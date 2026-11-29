@@ -55,7 +55,7 @@ assert.deepEqual([pushes.length, notified(a), logs().length], [0, null, 0]);
 // 開啟（設定頁的開關）→ 下一輪排程補發剛開放的那一場；再跑不會重發
 await m.updateSettings(env, club(), { notifyOnOpen: true });
 assert.equal(club().notify_on_open, 1);
-await m.updateSettings(env, club(), { casualFee: 250 });
+await m.updateSettings(env, club(), { casualFees: '250' });
 assert.equal(club().notify_on_open, 1, '沒帶的欄位不動');
 q(`UPDATE sessions SET court_no='第 3、4 場' WHERE id=?`, a);
 q(`INSERT INTO registrations (id, session_id, user_id, kind, status, queued_at, updated_at) VALUES ('r1',?,'U1','season','confirmed',?,?)`, a, at(0), at(0));
@@ -151,7 +151,7 @@ await runCron(locked, NOW);
 assert.deepEqual([pushes.length, line.calls, logs().length], quiet);
 assert.deepEqual({ ...q(`SELECT status, open_notified_at FROM sessions WHERE id=?`, g)[0] }, { status: 'open', open_notified_at: null });
 // 鎖住時設定改不了開關（開、關都不理），其他欄位照存
-await m.updateSettings(locked, club(), { notifyOnOpen: false, casualFee: 300 });
+await m.updateSettings(locked, club(), { notifyOnOpen: false, casualFees: '300' });
 assert.deepEqual([club().notify_on_open, club().casual_fee], [1, 300]);
 q(`UPDATE clubs SET notify_on_open = 0 WHERE id='c1'`);
 await m.updateSettings(locked, club(), { notifyOnOpen: true });

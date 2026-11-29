@@ -20,13 +20,13 @@ const App = {
   subtabs: {}, // 第一層 view → [{ view, label }]
   parentOf: {}, // 細節頁 → 所屬的分頁（例如點名頁屬於場次）
   KEEP: Symbol('keep'), // 動作回傳這個值時不重畫畫面
+  poll: null, // 畫面上的定時更新（例如申請的留言）；換畫面時清掉
 };
 
 const STATUS = { scheduled: '尚未開放', open: '報名中', closed: '已截止', cancelled: '已取消', done: '已結束' };
 const WEEKDAYS = '日一二三四五六';
 const $ = (id) => document.getElementById(id);
 
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 function localParts(iso) {
   const tz = App.state.me?.club.timezone || 'Asia/Taipei';
@@ -102,78 +102,33 @@ async function api(path, body) {
   return data;
 }
 
-/** 男女臨打費不同時，臨打報名才需要多選一次價錢。 */
-function feeByGender() {
-  const c = App.state.me?.club;
-  return !!c && c.casualFeeFemale != null && c.casualFeeFemale !== c.casualFee;
+/** 球團設定了多個臨打費時，臨打報名才需要多選一次價錢。 */
+function feeChoices() {
+  const opts = App.state.me?.club?.casualFees || [];
+  return opts.length > 1;
 }
 
-/** 臨打費的選單（男、女各自的價錢）。選的結果只記在這一筆報名上。 */
+/** 一個價錢怎麼顯示：「$200 學生」。 */
+const feeText = (o) => `$${o.amount}${o.label ? ` ${o.label}` : ''}`;
+
+/** 臨打費的選單（球團設定的價錢，第一個是預設）。選的結果只記在這一筆報名上。required = 自己報名要明確選一個。 */
 function feeSelect(required, value) {
-  const c = App.state.me.club;
-  const opt = (v, label) => `<option value="${v}" ${value === v ? 'selected' : ''}>${label}</option>`;
-  return `<select name="gender" ${required ? 'required' : ''}>
-    <option value="">${required ? '請選擇' : '不指定'}</option>
-    ${opt('M', `男 $${c.casualFee}`)}
-    ${opt('F', `女 $${c.casualFeeFemale}`)}</select>`;
+  const opts = App.state.me.club.casualFees;
+  const picked = (o, i) => (value != null ? Number(value) === o.amount : !required && i === 0);
+  return `<select name="fee" ${required ? 'required' : ''}>
+    ${required ? '<option value="">請選擇</option>' : ''}
+    ${opts.map((o, i) => `<option value="${o.amount}" ${picked(o, i) ? 'selected' : ''}>${esc(feeText(o))}</option>`).join('')}</select>`;
 }
 
-// 台灣球友常用的 18 級羽球分級表：[階級, 起, 迄, [[級數, 說明], ...]]
-const LEVEL_TIERS = [
-  ['新手階', 1, 3, [
-    ['1', '剛接觸羽球，知道比賽規則與基本禮儀'],
-    ['2', '中場的中高球可以來回 10 拍，發球成功率過半'],
-    ['3', '定點擊球有一半能打到後 2/3 場，發球成功率九成以上'],
-  ]],
-  ['初階', 4, 5, [
-    ['4', '握拍正確；定點長球男生能到後場、女生能到中後場；會基本平推，正反拍轉換還不順'],
-    ['5', '握拍正確、略懂基本腳步；不被壓迫時，基本球路有一定水準'],
-  ]],
-  ['初中階', 6, 7, [
-    ['6', '略懂腳步與基本輪轉（還不熟練）；開始會殺球、切球'],
-    ['7', '殺球、切球或長球的成功率與穩定性有七成以上；有基本防守，但沒有變化'],
-  ]],
-  ['中階', 8, 9, [
-    ['8', '有基本戰術與打點，熟悉輪轉；切、殺、長、吊都有七成以上準確度'],
-    ['9', '切、殺、長、吊有三種達九成以上的準確度與品質；發力已有強度'],
-  ]],
-  ['中進階', 10, 12, [
-    ['10', '輪轉熟練且能靈活運用；戰術與打點能有效得分'],
-    ['11', '切、殺、長、吊都準確，力量、速度、策略兼具；反拍各種球路都能輕鬆完成'],
-    ['12', '移位快、步法靈敏；殺、切、吊都有高強度的攻擊性'],
-  ]],
-  ['高階', 13, 15, [['13–15', '各種球路穩定熟練、防守沒有死角；球速快、品質高，戰術組織與爆發力都屬上等']]],
-  ['職業級', 16, 18, [['16–18', '球路、戰術、步法爐火純青，並有個人的球路風格']]],
-];
-
-/** 程度的選單（1–18 級，可不填）。 */
-function levelSelect(value) {
-  const options = LEVEL_TIERS.flatMap(([tier, from, to]) =>
-    Array.from({ length: to - from + 1 }, (_, i) => `<option value="${from + i}" ${Number(value) === from + i ? 'selected' : ''}>${from + i} 級・${tier}</option>`));
-  return `<select name="level"><option value="">不填</option>${options.join('')}</select>`;
-}
-
-/** 分級表的說明，收在可展開的區塊裡。 */
-function levelGuide() {
-  return `<details class="fold">
-    <summary>程度怎麼選？看羽球分級表</summary>
-    <table class="levels">${LEVEL_TIERS.map(([tier, from, to, rows]) => `
-      <tr class="tier"><th colspan="2">${tier}　${from}–${to} 級</th></tr>
-      ${rows.map(([n, text]) => `<tr><th>${n}</th><td>${text}</td></tr>`).join('')}`).join('')}
-    </table>
-    <div class="hint">台灣球友常用的 18 級分級表，僅供參考。不確定就選接近的，或留空。</div>
-  </details>`;
-}
-
-/** 臨打報名要填的欄位：臨打費（男女不同價時才有，必選）、程度（可不填）。last = 要先帶入的值。 */
+/** 臨打報名要填的欄位：臨打費（有多個價錢時才有，必選）、程度（可不填）。last = 要先帶入的值。 */
 function signupFields(last = {}) {
-  const fee = feeByGender();
+  const fee = feeChoices();
   return `
-    ${fee ? `<label>臨打費${feeSelect(true, last.gender)}</label>` : ''}
+    ${fee ? `<label>臨打費${feeSelect(true, last.fee)}</label>` : ''}
     <label${fee ? '' : ' class="full"'}>程度（可不填）${levelSelect(last.level)}</label>
     <div class="full">${levelGuide()}</div>`;
 }
-const signupValues = (fd) => ({ gender: fd.get('gender') || null, level: fd.get('level') ? Number(fd.get('level')) : null });
+const signupValues = (fd) => ({ fee: fd.get('fee') ? Number(fd.get('fee')) : null, level: fd.get('level') ? Number(fd.get('level')) : null });
 
 // 上次自己報名時選的臨打費與程度，只記在這支手機上，下次先帶入
 const lastJoin = {
@@ -225,6 +180,8 @@ function renderNav() {
 }
 
 App.render = async () => {
+  clearInterval(App.poll);
+  App.poll = null;
   renderNav();
   try {
     const view = App.views[App.state.view] || App.views.list;
@@ -470,8 +427,8 @@ App.forms.guest = async (fd, d) => {
 App.forms.join = async (fd, d) => {
   const fields = signupValues(fd);
   const r = await api(`/sessions/${d.sid}/register`, fields);
-  // 同價時表單沒有臨打費那一欄，保留之前記住的
-  lastJoin.set({ gender: fields.gender ?? lastJoin.get().gender ?? null, level: fields.level });
+  // 只有一個價錢時表單沒有臨打費那一欄，保留之前記住的
+  lastJoin.set({ fee: fields.fee ?? lastJoin.get().fee ?? null, level: fields.level });
   toast(r.status === 'confirmed' ? '報名成功：正取' : `已排入候補第 ${r.position} 位`);
   App.go('list');
 };

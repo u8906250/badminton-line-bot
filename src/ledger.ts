@@ -4,7 +4,6 @@
 import type { Club, Env, LedgerCategory, LedgerEntry, Role } from './types';
 import { UserError, isAdmin } from './types';
 import { int, str, ymd } from './manage';
-import { casualFeeFor } from './service';
 import { addDays, iso, localDate, nowIso, zonedToUtc } from './time';
 
 const CATEGORIES: readonly LedgerCategory[] = ['venue', 'shuttle', 'other_expense', 'other_income'];
@@ -85,40 +84,49 @@ export interface LedgerSummary {
 
 /**
  * 期間內的收支彙總。歸屬日期：
- * - 季打費：季期開始日（整季算一次，不看哪天勾已繳）；免季費的人（fee_exempt）已繳、未繳都不算
- * - 臨打費：場次當天。未收 = 已開打、未取消的場次裡，正取、沒被點名為缺席、還沒勾已收的臨打；
- *   金額沒填的用球團的臨打費估算（報名時選女生的用女生臨打費）
+ * - 季打費：季期開始日（整季算一次，不看哪天勾已繳）；金額是每個人的季費（管理員調整過的用調整的，
+ *   沒調整的用季期的季費）；免季費的人（fee_exempt）已繳、未繳都不算
+ * - 臨打費：場次當天。未收 = 已開打、未取消的場次裡，正取、沒被點名為缺席或請假、還沒勾已收的臨打；
+ *   金額是報名時選的價錢或管理員填的，都沒有就用球團預設的臨打費估算
  * - 手動登記的收支：登記時填的日期
  */
+/** 當地日期範圍 → UTC 時間範圍 [lo, hi)，用來比對場次的 start_at。 */
+export function startRange(club: Club, p: Period): { lo: string; hi: string } {
+  return {
+    lo: p.from ? iso(zonedToUtc(p.from, '00:00', club.timezone)) : '',
+    hi: p.to ? iso(zonedToUtc(addDays(p.to, 1), '00:00', club.timezone)) : '9999',
+  };
+}
+
 export async function ledgerSummary(env: Env, club: Club, p: Period, now = Date.now()): Promise<LedgerSummary> {
-  // 當地日期範圍 → UTC 時間範圍 [lo, hi)，用來比對場次的 start_at
-  const lo = p.from ? iso(zonedToUtc(p.from, '00:00', club.timezone)) : '';
-  const hi = p.to ? iso(zonedToUtc(addDays(p.to, 1), '00:00', club.timezone)) : '9999';
+  const { lo, hi } = startRange(club, p);
   const { results } = await env.DB.prepare(
-    `SELECT 'seasonPaid' AS k, COALESCE(SUM(se.fee), 0) AS total, COUNT(*) AS n
+    `SELECT 'seasonPaid' AS k, COALESCE(SUM(COALESCE(sm.fee_amount, se.fee)), 0) AS total, COUNT(*) AS n
        FROM season_members sm JOIN seasons se ON se.id = sm.season_id
-      WHERE se.club_id = ?1 AND sm.fee_paid = 1 AND sm.fee_exempt = 0 AND se.fee > 0 AND se.start_date >= ?4 AND se.start_date <= ?5
+      WHERE se.club_id = ?1 AND sm.fee_paid = 1 AND sm.fee_exempt = 0 AND COALESCE(sm.fee_amount, se.fee) > 0
+        AND se.start_date >= ?4 AND se.start_date <= ?5
      UNION ALL
-     SELECT 'seasonUnpaid', COALESCE(SUM(se.fee), 0), COUNT(*)
+     SELECT 'seasonUnpaid', COALESCE(SUM(COALESCE(sm.fee_amount, se.fee)), 0), COUNT(*)
        FROM season_members sm JOIN seasons se ON se.id = sm.season_id
-      WHERE se.club_id = ?1 AND sm.fee_paid = 0 AND sm.fee_exempt = 0 AND se.fee > 0 AND se.start_date >= ?4 AND se.start_date <= ?5
+      WHERE se.club_id = ?1 AND sm.fee_paid = 0 AND sm.fee_exempt = 0 AND COALESCE(sm.fee_amount, se.fee) > 0
+        AND se.start_date >= ?4 AND se.start_date <= ?5
      UNION ALL
      SELECT 'casualPaid', COALESCE(SUM(r.fee_amount), 0), COUNT(*)
        FROM registrations r JOIN sessions s ON s.id = r.session_id
       WHERE s.club_id = ?1 AND r.kind = 'casual' AND r.fee_paid = 1 AND s.start_at >= ?2 AND s.start_at < ?3
      UNION ALL
      SELECT 'casualUnpaid', COALESCE(SUM(d.fee), 0), COUNT(*) FROM (
-       SELECT COALESCE(r.fee_amount, CASE WHEN r.gender = 'F' THEN ?8 ELSE ?6 END) AS fee
+       SELECT COALESCE(r.fee_amount, ?6) AS fee
          FROM registrations r JOIN sessions s ON s.id = r.session_id
         WHERE s.club_id = ?1 AND r.kind = 'casual' AND r.status = 'confirmed' AND r.fee_paid = 0
-          AND (r.attended IS NULL OR r.attended = 1)
+          AND (r.attended IS NULL OR r.attended = 1) -- 點名為缺席（0）或臨時請假（2）的不算
           AND s.status <> 'cancelled' AND s.start_at <= ?7 AND s.start_at >= ?2 AND s.start_at < ?3
      ) d WHERE d.fee > 0
      UNION ALL
      SELECT category, COALESCE(SUM(amount), 0), COUNT(*)
        FROM ledger_entries WHERE club_id = ?1 AND occurred_on >= ?4 AND occurred_on <= ?5 GROUP BY category`,
   )
-    .bind(club.id, lo, hi, p.from ?? '0000-00-00', p.to ?? '9999-12-31', club.casual_fee, iso(now), casualFeeFor(club, 'F'))
+    .bind(club.id, lo, hi, p.from ?? '0000-00-00', p.to ?? '9999-12-31', club.casual_fee, iso(now))
     .all<{ k: string; total: number; n: number }>();
 
   const get = (k: string) => results.find((r) => r.k === k) ?? { total: 0, n: 0 };
@@ -160,13 +168,24 @@ export async function listLedgerEntries(env: Env, club: Club, p: Period): Promis
   return results.map((e) => ({ id: e.id, category: e.category, amount: e.amount, date: e.occurred_on, note: e.note }));
 }
 
+/** 期間選單的季期：不同時段的季期常常日期一樣，併成一個選項（名字不同的用「／」接起來）。 */
+function periodsOfSeasons(rows: { name: string; start_date: string; end_date: string }[]) {
+  const byRange = new Map<string, { names: string[]; startDate: string; endDate: string }>();
+  for (const se of rows) {
+    const k = `${se.start_date}|${se.end_date}`;
+    const p = byRange.get(k) ?? byRange.set(k, { names: [], startDate: se.start_date, endDate: se.end_date }).get(k)!;
+    if (!p.names.includes(se.name)) p.names.push(se.name);
+  }
+  return [...byRange.values()].map((p) => ({ name: p.names.join('／'), startDate: p.startDate, endDate: p.endDate }));
+}
+
 /** 記帳頁一次要用到的資料：期間、彙總、明細，以及用來組期間選單的季期。 */
 export async function ledgerView(env: Env, club: Club, q: Record<string, string | undefined>, now = Date.now()) {
   const period = await resolvePeriod(env, club, q, now);
   const [summary, entries, seasons] = await Promise.all([
     ledgerSummary(env, club, period, now),
     listLedgerEntries(env, club, period),
-    env.DB.prepare('SELECT name, start_date, end_date FROM seasons WHERE club_id = ? ORDER BY start_date DESC')
+    env.DB.prepare('SELECT name, start_date, end_date FROM seasons WHERE club_id = ? ORDER BY start_date DESC, rowid')
       .bind(club.id)
       .all<{ name: string; start_date: string; end_date: string }>(),
   ]);
@@ -174,7 +193,7 @@ export async function ledgerView(env: Env, club: Club, q: Record<string, string 
     ...period,
     summary,
     entries,
-    seasons: seasons.results.map((se) => ({ name: se.name, startDate: se.start_date, endDate: se.end_date })),
+    seasons: periodsOfSeasons(seasons.results),
   };
 }
 

@@ -38,26 +38,29 @@ assert.equal(new Date(zonedToUtc('2026-10-14', '20:00', 'Asia/Taipei')).toISOStr
 assert.equal(formatLocal(Date.parse('2026-10-14T12:00:00Z'), 'Asia/Taipei'), '10/14（三）20:00');
 
 // --- 指令解析 ---
-const join = (o: object) => ({ type: 'join', weekday: undefined, guest: undefined, gender: undefined, level: undefined, ...o });
+const join = (o: object) => ({ type: 'join', weekday: undefined, guest: undefined, fee: undefined, feeWord: undefined, level: undefined, ...o });
 assert.deepEqual(parseCommand('+1'), join({}));
 assert.deepEqual(parseCommand('＋1 小明'), join({ guest: '小明' }));
 assert.deepEqual(parseCommand('+1 週三 小明'), join({ weekday: 3, guest: '小明' }));
-// 最後面的詞是男／女時當成性別：自己（+1 女）或朋友（+1 小美 女）都可以加
-assert.deepEqual(parseCommand('+1 小美 女'), join({ guest: '小美', gender: 'F' }));
-assert.deepEqual(parseCommand('＋１　週三　小美　女生'), join({ weekday: 3, guest: '小美', gender: 'F' }));
-assert.deepEqual(parseCommand('+1 阿明 男'), join({ guest: '阿明', gender: 'M' }));
-assert.deepEqual(parseCommand('+1 女'), join({ gender: 'F' }));
-assert.deepEqual(parseCommand('+1 週三 男生'), join({ weekday: 3, gender: 'M' }));
-assert.deepEqual(parseCommand('-1 小美 女'), { type: 'cancel', weekday: undefined, guest: '小美' });
-// 程度：6級、L6、Lv6 這類寫法，和性別的順序不拘；光一個數字仍當成名字
+// 最後面的「$200」「200元」是選臨打費：自己（+1 $200）或朋友（+1 小美 $200）都可以加；全形也認得
+assert.deepEqual(parseCommand('+1 小美 $200'), join({ guest: '小美', fee: 200 }));
+assert.deepEqual(parseCommand('＋１　週三　小美　＄２００'), join({ weekday: 3, guest: '小美', fee: 200 }));
+assert.deepEqual(parseCommand('+1 200元'), join({ fee: 200 }));
+assert.deepEqual(parseCommand('+1 週三 NT$150'), join({ weekday: 3, fee: 150 }));
+assert.deepEqual(parseCommand('-1 小美 $200'), { type: 'cancel', weekday: undefined, guest: '小美' });
+// 說明（「學生」）在知道球團的價錢後才比對，這裡還是名字的一部分；以前的男／女寫法先收下來（feeWord），之後回覆新的寫法
+assert.deepEqual(parseCommand('+1 小美 學生'), join({ guest: '小美 學生' }));
+assert.deepEqual(parseCommand('+1 小美 女'), join({ guest: '小美', feeWord: '女' }));
+assert.deepEqual(parseCommand('+1 男生'), join({ feeWord: '男生' }));
+// 程度：6級、L6、Lv6 這類寫法，和臨打費的順序不拘；光一個數字仍當成名字（有多個價錢時，剛好等於某個價錢的會當成選價錢，在 joinFee）
 assert.deepEqual(parseCommand('+1 6級'), join({ level: 6 }));
-assert.deepEqual(parseCommand('+1 女 ６級'), join({ gender: 'F', level: 6 }));
-assert.deepEqual(parseCommand('+1 小美 L10 女'), join({ guest: '小美', gender: 'F', level: 10 }));
+assert.deepEqual(parseCommand('+1 $200 ６級'), join({ fee: 200, level: 6 }));
+assert.deepEqual(parseCommand('+1 小美 L10 200元'), join({ guest: '小美', fee: 200, level: 10 }));
 assert.deepEqual(parseCommand('+1 週三 阿明 lv.4'), join({ weekday: 3, guest: '阿明', level: 4 }));
 assert.deepEqual(parseCommand('+1 Level8級'), join({ level: 8 }));
 assert.deepEqual(parseCommand('+1 6'), join({ guest: '6' }));
 assert.deepEqual(parseCommand('+1 99級'), join({ level: 99 }), '超出範圍的在報名時才擋');
-assert.deepEqual(parseCommand('-1 小美 女 6級'), { type: 'cancel', weekday: undefined, guest: '小美' });
+assert.deepEqual(parseCommand('-1 小美 $200 6級'), { type: 'cancel', weekday: undefined, guest: '小美' });
 assert.deepEqual(parseCommand('－1'), { type: 'cancel', weekday: undefined, guest: undefined });
 assert.deepEqual(parseCommand('請假 星期日'), { type: 'leave', weekday: 0 });
 assert.deepEqual(parseCommand('/綁定 週三 羽球團'), { type: 'bind', arg: '週三 羽球團' });
@@ -70,7 +73,7 @@ for (const [id, n] of [['U1','季打甲'],['U2','季打乙'],['U3','臨打丙'],
 q(`INSERT INTO clubs (id, line_group_id, name, created_at) VALUES ('c1','G1','測試球團',?)`, now);
 for (const u of ['U1','U2','U3','U4','U5']) q(`INSERT INTO club_members (club_id, user_id, role, joined_at) VALUES ('c1',?,'member',?)`, u, now);
 q(`INSERT INTO schedules (id, club_id, weekday, start_time, end_time, venue, court_no, courts, capacity) VALUES ('wed','c1',3,'20:00','22:00','體育館','第 3 場',1,3)`);
-q(`INSERT INTO seasons VALUES ('s1','c1','Q4','2026-10-01','2026-12-31',3000)`);
+q(`INSERT INTO seasons (id, club_id, name, start_date, end_date, fee) VALUES ('s1','c1','Q4','2026-10-01','2026-12-31',3000)`);
 q(`INSERT INTO season_members (season_id, user_id) VALUES ('s1','U1'),('s1','U2')`);
 
 await runCron(env);
@@ -92,8 +95,8 @@ q(`UPDATE sessions SET status='open' WHERE id=?`, sid);
 
 assert.deepEqual(await svc.register(env, club, getS(), 'U3'), { status: 'confirmed', position: 0 });
 assert.deepEqual(await svc.register(env, club, getS(), 'U4', undefined, { level: 7 }), { status: 'waitlist', position: 1 });
-assert.deepEqual(await svc.register(env, club, getS(), 'U3', '小明', { gender: 'M', level: 4 }), { status: 'waitlist', position: 2 });
-assert.deepEqual(q(`SELECT gender, level FROM registrations WHERE session_id=? AND guest_name='小明'`, sid).map((x) => ({ ...x })), [{ gender: 'M', level: 4 }]);
+assert.deepEqual(await svc.register(env, club, getS(), 'U3', '小明', { feeAmount: 200, level: 4 }), { status: 'waitlist', position: 2 });
+assert.deepEqual(q(`SELECT fee_amount, level FROM registrations WHERE session_id=? AND guest_name='小明'`, sid).map((x) => ({ ...x })), [{ fee_amount: 200, level: 4 }], '選的臨打費直接記在金額');
 await assert.rejects(svc.register(env, club, getS(), 'U3'), /已經報名了（正取）/);
 await assert.rejects(svc.register(env, club, getS(), 'U1'), /季打成員/);
 

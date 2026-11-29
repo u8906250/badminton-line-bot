@@ -1,11 +1,12 @@
 // 管理員功能的規則：球團設定、時段、季期與季打名單、場次管理、點名收費、角色。
 // 只處理資料與規則，不碰 HTTP，方便測試；路由在 admin.ts。
 
-import type { Club, Env, Gender, RegKind, RegStatus, Registration, Role, Schedule, Season, Session } from './types';
+import type { Club, Env, FeeOption, RegKind, RegStatus, Registration, Role, Schedule, Season, Session } from './types';
 import { EXTERNAL_PREFIX, UserError, isExternal, openNoticeEnabled } from './types';
 import { advanceStatuses, generateSessions, regWindow, seedSeasonStmt, slotTimes } from './cron';
-import { type Promoted, type QueueResult, casualFeeFor, changeAndPromote, rebalance, register, releaseLeftMember, unleave } from './service';
-import { iso, localDate, nowIso } from './time';
+import { type Promoted, type QueueResult, changeAndPromote, rebalance, register, releaseLeftMember, unleave } from './service';
+import { addDays, iso, localDate, nowIso } from './time';
+import { ATTENTION_SQL } from './apply';
 
 // ---------- 輸入檢查 ----------
 
@@ -39,11 +40,28 @@ export function ymd(v: unknown, label: string): string {
   return v;
 }
 
-/** 臨打報名時選的性別：'M' / 'F'；空值 = 沒選。 */
-export function gender(v: unknown): Gender | null {
-  if (v === null || v === undefined || v === '') return null;
-  if (v !== 'M' && v !== 'F') throw new UserError('性別只能是男或女');
-  return v;
+/**
+ * 設定頁的臨打費：一行一個價錢、後面可以加說明（「250」「200 學生」「$150 新朋友」），第一行是預設。
+ * 也收 [{ amount, label }]。最多 6 個，金額不能重複（報名時是用金額記選了哪一個）。
+ */
+export function parseFeeOptions(v: unknown): FeeOption[] {
+  const rows: { amount: unknown; label: unknown }[] = Array.isArray(v)
+    ? v.map((o) => ({ amount: o?.amount, label: o?.label }))
+    : String(v ?? '')
+        .split(/\r?\n/)
+        .map((l) => l.normalize('NFKC').trim())
+        .filter(Boolean)
+        .map((l) => {
+          const m = l.match(/^(?:NT)?\$?\s*(\d+)\s*元?\s*(.*)$/i);
+          if (!m) throw new UserError(`臨打費「${l}」看不懂：每一行先寫金額，後面可以加說明，例如「200 學生」`);
+          return { amount: m[1], label: m[2] };
+        });
+  if (!rows.length) throw new UserError('請至少設定一個臨打費');
+  if (rows.length > 6) throw new UserError('臨打費最多設定 6 個價錢');
+  const out = rows.map((r) => ({ amount: int(r.amount, 0, 100_000, '臨打費'), label: str(r.label ?? '', 10, '臨打費的說明', false) }));
+  const dup = out.find((o, i) => out.findIndex((x) => x.amount === o.amount) !== i);
+  if (dup) throw new UserError(`臨打費 $${dup.amount} 重複了，每個價錢只能設定一次`);
+  return out;
 }
 
 /** 臨打報名時填的程度：18 級羽球分級表的 1–18；空值 = 沒填。 */
@@ -77,10 +95,11 @@ function futureSessionsWhere(extra: string): string {
 export async function updateSettings(env: Env, club: Club, input: Record<string, unknown>): Promise<Club> {
   const next: Club = { ...club };
   if (has(input, 'name')) next.name = str(input.name, 30, '球團名稱')!;
-  if (has(input, 'casualFee')) next.casual_fee = int(input.casualFee, 0, 100_000, '臨打費');
-  if (has(input, 'casualFeeFemale')) {
-    const v = input.casualFeeFemale;
-    next.casual_fee_female = v === null || v === '' ? null : int(v, 0, 100_000, '女生臨打費');
+  if (has(input, 'casualFees')) {
+    // 第一個價錢是預設，也存一份在 casual_fee（沒選價錢的報名、記帳估未收都用它）
+    const opts = parseFeeOptions(input.casualFees);
+    next.casual_fees = JSON.stringify(opts);
+    next.casual_fee = opts[0].amount;
   }
   if (has(input, 'rules')) next.rules = str(input.rules, 1000, '球團規則', false);
   if (has(input, 'ledgerVisible')) next.ledger_visible = input.ledgerVisible ? 1 : 0;
@@ -94,10 +113,10 @@ export async function updateSettings(env: Env, club: Club, input: Record<string,
     next.cancel_deadline_minutes_before = v === null || v === '' ? null : int(v, 0, WEEK, '取消期限');
   }
   await env.DB.prepare(
-    `UPDATE clubs SET name = ?, casual_fee = ?, casual_fee_female = ?, rules = ?, ledger_visible = ?, notify_on_open = ?, reg_open_days_before = ?, reg_open_time = ?,
+    `UPDATE clubs SET name = ?, casual_fee = ?, casual_fees = ?, rules = ?, ledger_visible = ?, notify_on_open = ?, reg_open_days_before = ?, reg_open_time = ?,
        reg_close_minutes_before = ?, cancel_deadline_minutes_before = ? WHERE id = ?`,
   )
-    .bind(next.name, next.casual_fee, next.casual_fee_female, next.rules, next.ledger_visible, next.notify_on_open, next.reg_open_days_before, next.reg_open_time, next.reg_close_minutes_before, next.cancel_deadline_minutes_before, club.id)
+    .bind(next.name, next.casual_fee, next.casual_fees, next.rules, next.ledger_visible, next.notify_on_open, next.reg_open_days_before, next.reg_open_time, next.reg_close_minutes_before, next.cancel_deadline_minutes_before, club.id)
     .run();
   if (
     next.reg_open_days_before !== club.reg_open_days_before ||
@@ -227,8 +246,10 @@ export async function setScheduleActive(
   let removed = 0;
   let kept = 0;
   for (const s of results) {
+    // 有臨打報名、或有人用公開頁面申請過的場次留著（申請的留言掛在場次上）
     const casual = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM registrations WHERE session_id = ? AND kind = 'casual' AND status <> 'cancelled'`,
+      `SELECT (SELECT COUNT(*) FROM registrations WHERE session_id = ?1 AND kind = 'casual' AND status <> 'cancelled')
+            + (SELECT COUNT(*) FROM applications WHERE session_id = ?1) AS n`,
     )
       .bind(s.id)
       .first<{ n: number }>();
@@ -248,30 +269,52 @@ export async function setScheduleActive(
 // ---------- 季期與季打名單 ----------
 
 export interface SeasonView extends Season {
-  /** feeExempt = 不收季費；external = 不在 LINE 上、由管理員手動加入的人 */
-  members: { userId: string; name: string; feePaid: boolean; paidAt: string | null; feeExempt: boolean; external: boolean }[];
+  /** 已經排好、掛在這一季的場次數（有的話就不能改時段） */
+  session_count: number;
+  /** 「一鍵新增下一季」會建立的名稱與日期（nextSeasonDraft） */
+  next: SeasonDraft;
+  /**
+   * fee = 這個人要繳的季費（有調整用調整的，沒有用季期的）；feeAmount = 管理員調整的金額，null = 沒調整。
+   * feeExempt = 不收季費；external = 不在 LINE 上、由管理員手動加入的人
+   */
+  members: {
+    userId: string;
+    name: string;
+    fee: number;
+    feeAmount: number | null;
+    feePaid: boolean;
+    paidAt: string | null;
+    feeExempt: boolean;
+    external: boolean;
+  }[];
 }
 
 export async function listSeasons(env: Env, club: Club): Promise<SeasonView[]> {
-  const { results: seasons } = await env.DB.prepare('SELECT * FROM seasons WHERE club_id = ? ORDER BY start_date DESC')
+  const { results: seasons } = await env.DB.prepare(
+    `SELECT se.*, (SELECT COUNT(*) FROM sessions s WHERE s.season_id = se.id) AS session_count
+     FROM seasons se WHERE se.club_id = ? ORDER BY se.start_date DESC`,
+  )
     .bind(club.id)
-    .all<Season>();
+    .all<Season & { session_count: number }>();
   const out: SeasonView[] = [];
   for (const se of seasons) {
     const { results } = await env.DB.prepare(
-      `SELECT sm.user_id, COALESCE(m.nickname, u.display_name) AS name, sm.fee_paid, sm.paid_at, sm.fee_exempt
+      `SELECT sm.user_id, COALESCE(m.nickname, u.display_name) AS name, sm.fee_paid, sm.paid_at, sm.fee_exempt, sm.fee_amount
        FROM season_members sm
        JOIN users u ON u.line_user_id = sm.user_id
        LEFT JOIN club_members m ON m.club_id = ? AND m.user_id = sm.user_id
        WHERE sm.season_id = ? ORDER BY name`,
     )
       .bind(club.id, se.id)
-      .all<{ user_id: string; name: string; fee_paid: number; paid_at: string | null; fee_exempt: number }>();
+      .all<{ user_id: string; name: string; fee_paid: number; paid_at: string | null; fee_exempt: number; fee_amount: number | null }>();
     out.push({
       ...se,
+      next: nextSeasonDraft(se),
       members: results.map((r) => ({
         userId: r.user_id,
         name: r.name,
+        fee: r.fee_amount ?? se.fee,
+        feeAmount: r.fee_amount,
         feePaid: !!r.fee_paid,
         paidAt: r.paid_at,
         feeExempt: !!r.fee_exempt,
@@ -282,32 +325,141 @@ export async function listSeasons(env: Env, club: Club): Promise<SeasonView[]> {
   return out;
 }
 
+export interface SeasonDraft {
+  name: string;
+  startDate: string;
+  endDate: string;
+}
+
+const ZH_QUARTER = '一二三四';
+const lastDayOfMonth = (y: number, m: number) => new Date(Date.UTC(y, m, 0)).getUTCDate(); // m 是 1–12
+
+/**
+ * 下一季的名稱與日期（使用者 2026-11-16 要求「一年 4 季，內容都一樣除了日期範圍，一鍵新增一季」）：
+ * - 日期：從這季結束的隔天開始。這季剛好是整月（1 號開始、月底結束）就接同樣月數（季打通常是整季三個月），否則接同樣天數。
+ * - 名稱：「2026第四季」→「2027第一季」、「115年第二季」→「115年第三季」、「2026 Q4」→「2027 Q1」；認不出來就是「原名（下一季）」，建好後可以改。
+ */
+export function nextSeasonDraft(se: { name: string; start_date: string; end_date: string }): SeasonDraft {
+  const startDate = addDays(se.end_date, 1);
+  const [sy, sm, sd] = se.start_date.split('-').map(Number);
+  const [ey, em, ed] = se.end_date.split('-').map(Number);
+  let endDate: string;
+  if (sd === 1 && ed === lastDayOfMonth(ey, em)) {
+    const months = ey * 12 + em - (sy * 12 + sm) + 1;
+    const [ny, nm] = startDate.split('-').map(Number);
+    const last = new Date(Date.UTC(ny, nm - 1 + months - 1, 1));
+    endDate = `${last.getUTCFullYear()}-${String(last.getUTCMonth() + 1).padStart(2, '0')}-${String(lastDayOfMonth(last.getUTCFullYear(), last.getUTCMonth() + 1)).padStart(2, '0')}`;
+  } else {
+    const days = Math.round((Date.UTC(ey, em - 1, ed) - Date.UTC(sy, sm - 1, sd)) / 86_400_000);
+    endDate = addDays(startDate, days);
+  }
+  const bump = (year: string, q: number): [string, number] => (q === 3 ? [String(Number(year) + 1), 0] : [year, q + 1]);
+  let name = `${se.name}（下一季）`;
+  const zh = se.name.match(/^(.*?)(\d+)(\D*?)第([一二三四])季(.*)$/);
+  const qn = se.name.match(/^(.*?)(\d+)(\s*)[Qq]([1-4])(.*)$/);
+  if (zh) {
+    const [y, q] = bump(zh[2], ZH_QUARTER.indexOf(zh[4]));
+    name = `${zh[1]}${y}${zh[3]}第${ZH_QUARTER[q]}季${zh[5]}`;
+  } else if (qn) {
+    const [y, q] = bump(qn[2], Number(qn[4]) - 1);
+    name = `${qn[1]}${y}${qn[3]}Q${q + 1}${qn[5]}`;
+  }
+  return { name: name.slice(0, 30), startDate, endDate };
+}
+
+/**
+ * 一鍵新增下一季：同一個時段、同樣的季費，季打名單（含免季費的設定）照這季複製，日期與名稱用 nextSeasonDraft。
+ * 不複製已繳、個人調整過的季費（通常是半季加入之類的一次性狀況）。已經不在球團的人略過。
+ * 加入季打成員走 addSeasonMembers（新的這季已經排好的場次會立刻佔位，名額滿時退回臨打），變動回傳給路由推播。
+ */
+export async function createNextSeason(
+  env: Env,
+  club: Club,
+  sourceId: string,
+  now = Date.now(),
+): Promise<{ season: Season; members: number; skipped: number; changes: Changes }> {
+  const src = await getSeason(env, club, sourceId);
+  if (!src.schedule_id) throw new UserError('這季沒有指定時段，請在時段底下新增季期');
+  const draft = nextSeasonDraft(src);
+  const season = await createSeason(env, club, { ...draft, fee: src.fee, scheduleId: src.schedule_id }, now);
+  const [all, keep] = await env.DB.batch([
+    env.DB.prepare('SELECT COUNT(*) AS n FROM season_members WHERE season_id = ?').bind(src.id),
+    env.DB.prepare(
+      `SELECT sm.user_id, sm.fee_exempt FROM season_members sm
+       JOIN club_members cm ON cm.club_id = ?1 AND cm.user_id = sm.user_id WHERE sm.season_id = ?2`,
+    ).bind(club.id, src.id),
+  ]);
+  const rows = keep.results as { user_id: string; fee_exempt: number }[];
+  const changes = rows.length ? await addSeasonMembers(env, club, season.id, rows.map((r) => r.user_id), now) : noChanges();
+  const exempt = rows.filter((r) => r.fee_exempt);
+  if (exempt.length) {
+    await env.DB.batch(exempt.map((r) => env.DB.prepare('UPDATE season_members SET fee_exempt = 1 WHERE season_id = ? AND user_id = ?').bind(season.id, r.user_id)));
+  }
+  return { season, members: rows.length, skipped: (all.results[0] as { n: number }).n - rows.length, changes };
+}
+
+/**
+ * 季期是哪個每週時段的（使用者 2026-11-16 要求季打和時段放在一起：有多個時段時，季打成員只佔自己那個時段的場次）。
+ * 要帶時段；球團只有一個使用中的時段時可以不帶。
+ */
+async function seasonSchedule(env: Env, club: Club, v: unknown): Promise<string> {
+  if (typeof v === 'string' && v) {
+    const sc = await env.DB.prepare('SELECT id, active FROM schedules WHERE id = ? AND club_id = ?').bind(v, club.id).first<{ id: string; active: number }>();
+    if (!sc) throw new UserError('找不到這個時段');
+    if (!sc.active) throw new UserError('這個時段已停用');
+    return sc.id;
+  }
+  const { results } = await env.DB.prepare('SELECT id FROM schedules WHERE club_id = ? AND active = 1').bind(club.id).all<{ id: string }>();
+  if (results.length === 1) return results[0].id;
+  throw new UserError(results.length ? '請選擇這一季是哪個時段的' : '請先新增每週時段，再建立季期');
+}
+
+/** 同一個時段（或所有時段共用的舊季期）日期不能重疊：一場只能屬於一個季期。 */
+async function assertNoOverlap(env: Env, club: Club, scheduleId: string, startDate: string, endDate: string, exceptId = ''): Promise<void> {
+  const overlap = await env.DB.prepare(
+    `SELECT name FROM seasons WHERE club_id = ?1 AND NOT (end_date < ?2 OR start_date > ?3)
+       AND (schedule_id IS NULL OR schedule_id = ?4) AND id <> ?5 LIMIT 1`,
+  )
+    .bind(club.id, startDate, endDate, scheduleId, exceptId)
+    .first<{ name: string }>();
+  if (overlap) throw new UserError(`日期和同一個時段的「${overlap.name}」重疊`);
+}
+
 export async function createSeason(env: Env, club: Club, input: Record<string, unknown>, now = Date.now()): Promise<Season> {
   const name = str(input.name, 30, '季期名稱')!;
   const startDate = ymd(input.startDate, '開始日期');
   const endDate = ymd(input.endDate, '結束日期');
   const fee = int(input.fee, 0, 1_000_000, '季費');
   if (endDate < startDate) throw new UserError('結束日期不能早於開始日期');
-  const overlap = await env.DB.prepare(
-    'SELECT name FROM seasons WHERE club_id = ? AND NOT (end_date < ? OR start_date > ?) LIMIT 1',
-  )
-    .bind(club.id, startDate, endDate)
-    .first<{ name: string }>();
-  if (overlap) throw new UserError(`日期和「${overlap.name}」重疊`);
+  const scheduleId = await seasonSchedule(env, club, input.scheduleId);
+  await assertNoOverlap(env, club, scheduleId, startDate, endDate);
   const id = `sea_${crypto.randomUUID().slice(0, 8)}`;
-  await env.DB.prepare('INSERT INTO seasons (id, club_id, name, start_date, end_date, fee) VALUES (?, ?, ?, ?, ?, ?)')
-    .bind(id, club.id, name, startDate, endDate, fee)
+  await env.DB.prepare('INSERT INTO seasons (id, club_id, name, start_date, end_date, fee, schedule_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, club.id, name, startDate, endDate, fee, scheduleId)
     .run();
-  await generateSessions(env, now, club.id); // 讓已產生的場次掛上這個季期
+  await generateSessions(env, now, club.id); // 讓這個時段已產生的場次掛上這個季期
   return (await env.DB.prepare('SELECT * FROM seasons WHERE id = ?').bind(id).first<Season>())!;
 }
 
-/** 季期只開放修改名稱與季費；日期影響已排好的場次，要改日期請刪掉重建。 */
-export async function updateSeason(env: Env, club: Club, seasonId: string, input: Record<string, unknown>): Promise<void> {
+/**
+ * 季期可以改名稱、季費；還沒有排好的場次時也可以改時段（選錯了用）。日期影響已排好的場次，不開放修改。
+ */
+export async function updateSeason(env: Env, club: Club, seasonId: string, input: Record<string, unknown>, now = Date.now()): Promise<void> {
   const se = await getSeason(env, club, seasonId);
   const name = has(input, 'name') ? str(input.name, 30, '季期名稱')! : se.name;
   const fee = has(input, 'fee') ? int(input.fee, 0, 1_000_000, '季費') : se.fee;
-  await env.DB.prepare('UPDATE seasons SET name = ?, fee = ? WHERE id = ?').bind(name, fee, se.id).run();
+  let scheduleId = se.schedule_id;
+  if (has(input, 'scheduleId')) {
+    const next = await seasonSchedule(env, club, input.scheduleId);
+    if (next !== se.schedule_id) {
+      const used = await env.DB.prepare('SELECT COUNT(*) AS n FROM sessions WHERE season_id = ?').bind(se.id).first<{ n: number }>();
+      if (used?.n) throw new UserError('這季已經有排好的場次了，不能改時段');
+      await assertNoOverlap(env, club, next, se.start_date, se.end_date, se.id);
+      scheduleId = next;
+    }
+  }
+  await env.DB.prepare('UPDATE seasons SET name = ?, fee = ?, schedule_id = ? WHERE id = ?').bind(name, fee, scheduleId, se.id).run();
+  if (scheduleId !== se.schedule_id) await generateSessions(env, now, club.id);
 }
 
 async function getSeason(env: Env, club: Club, seasonId: string): Promise<Season> {
@@ -434,6 +586,35 @@ export async function setSeasonFeePaid(env: Env, club: Club, seasonId: string, u
 }
 
 /**
+ * 調整某位季打成員這一季的季費（例如半季加入、優惠價）。null、空白或和季期的季費相同 = 回到用季期的季費
+ * （之後改季期的季費會跟著變）。不收的人用免季費，不填 0。回傳調整後他要繳的金額。
+ */
+export async function setSeasonFeeAmount(env: Env, club: Club, seasonId: string, userId: string, amount: unknown): Promise<number> {
+  const se = await getSeason(env, club, seasonId);
+  const sm = await env.DB.prepare('SELECT fee_exempt FROM season_members WHERE season_id = ? AND user_id = ?')
+    .bind(se.id, userId)
+    .first<{ fee_exempt: number }>();
+  if (!sm) throw new UserError('這位不在這季的季打名單上');
+  if (sm.fee_exempt) throw new UserError('這位設定為免季費，不用填季費');
+  const v = amount === null || amount === undefined || amount === '' ? null : int(amount, 0, 1_000_000, '季費');
+  const saved = v === se.fee ? null : v;
+  if (saved === 0) throw new UserError('不收季費的話，請勾「免季費」');
+  await env.DB.prepare('UPDATE season_members SET fee_amount = ? WHERE season_id = ? AND user_id = ?')
+    .bind(saved, se.id, userId)
+    .run();
+  return saved ?? se.fee;
+}
+
+/** 封存或取消封存：季期結束後才能封存，封存只是收到時段底下的「已封存」，季打名單、已繳、記帳都不變。 */
+export async function setSeasonArchived(env: Env, club: Club, seasonId: string, archived: boolean, now = Date.now()): Promise<void> {
+  const se = await getSeason(env, club, seasonId);
+  if (archived && se.end_date >= localDate(now, club.timezone)) throw new UserError('季期結束後才能封存');
+  await env.DB.prepare('UPDATE seasons SET archived_at = ? WHERE id = ?')
+    .bind(archived ? (se.archived_at ?? iso(now)) : null, se.id)
+    .run();
+}
+
+/**
  * 設定某位季打成員這一季免季費（例如教練、幹部），由管理員決定，LINE 上或不在 LINE 上的人都可以。
  * 免季費的人記帳時已繳、未繳都不算。已經勾了已繳的人不能直接設成免季費，免得收過的錢從帳上消失。
  */
@@ -455,18 +636,23 @@ export interface AdminSessionView extends Session {
   confirmed: number;
   waitlist: number;
   leave: number;
+  /** 這一場的臨時報名申請筆數，與其中要管理員處理的（等待確認、有新留言） */
+  applications: number;
+  apply_attention: number;
 }
 
-/** 管理用場次清單：近兩週已結束的（方便補點名）＋未來場次。 */
+/** 管理用場次清單：近兩週已結束的（方便補點名）＋未來場次。封存的也在裡面（archived_at 有值），由頁面收到最下面。 */
 export async function listAdminSessions(env: Env, club: Club, now = Date.now()): Promise<AdminSessionView[]> {
   const { results } = await env.DB.prepare(
     `SELECT s.*,
        (SELECT COUNT(*) FROM registrations r WHERE r.session_id = s.id AND r.status = 'confirmed') AS confirmed,
        (SELECT COUNT(*) FROM registrations r WHERE r.session_id = s.id AND r.status = 'waitlist') AS waitlist,
-       (SELECT COUNT(*) FROM registrations r WHERE r.session_id = s.id AND r.status = 'leave') AS leave
-     FROM sessions s WHERE s.club_id = ? AND s.end_at > ? ORDER BY s.start_at LIMIT 30`,
+       (SELECT COUNT(*) FROM registrations r WHERE r.session_id = s.id AND r.status = 'leave') AS leave,
+       (SELECT COUNT(*) FROM applications a WHERE a.session_id = s.id) AS applications,
+       (SELECT COUNT(*) FROM applications a WHERE a.session_id = s.id AND ${ATTENTION_SQL}) AS apply_attention
+     FROM sessions s WHERE s.club_id = ?1 AND s.end_at > ?3 ORDER BY s.start_at LIMIT 30`,
   )
-    .bind(club.id, iso(now - 14 * 86_400_000))
+    .bind(club.id, iso(now), iso(now - 14 * 86_400_000))
     .all<AdminSessionView>();
   return results;
 }
@@ -517,6 +703,15 @@ export async function setSessionCourt(env: Env, club: Club, sessionId: string, c
   return saved;
 }
 
+/** 封存或取消封存：只有已結束的場次能封存，封存只是不列在管理頁面的場次列表，報名、點名、收費都不變。 */
+export async function setSessionArchived(env: Env, club: Club, sessionId: string, archived: boolean, now = Date.now()): Promise<void> {
+  const s = await getSessionOrThrow(env, club, sessionId);
+  if (archived && s.status !== 'done') throw new UserError('場次結束後才能封存');
+  await env.DB.prepare('UPDATE sessions SET archived_at = ? WHERE id = ?')
+    .bind(archived ? (s.archived_at ?? iso(now)) : null, s.id)
+    .run();
+}
+
 /** 管理員代成員報名（不受開放、截止時間限制）。fields = 報名時選的臨打費（性別）與程度。 */
 export async function adminRegister(
   env: Env,
@@ -524,7 +719,7 @@ export async function adminRegister(
   sessionId: string,
   userId: string,
   guestName?: string,
-  fields: { gender?: Gender | null; level?: number | null } = {},
+  fields: { feeAmount?: number | null; level?: number | null } = {},
 ): Promise<QueueResult> {
   const s = await getSessionOrThrow(env, club, sessionId);
   const m = await env.DB.prepare('SELECT 1 AS ok FROM club_members WHERE club_id = ? AND user_id = ?').bind(club.id, userId).first();
@@ -552,15 +747,21 @@ export async function adminCancelRegistration(
   return out;
 }
 
-/** 管理員代季打成員銷假（不在 LINE 上的人只能這樣銷假）。規則和自己銷假相同。 */
+/**
+ * 管理員代季打成員銷假（不在 LINE 上的人只能這樣銷假）。名額規則和自己銷假相同，
+ * 但開打後、結束前也可以（點名時按錯「請假」要能改回來）。
+ */
 export async function adminUnleave(env: Env, club: Club, sessionId: string, registrationId: string): Promise<QueueResult> {
   const s = await getSessionOrThrow(env, club, sessionId);
   const reg = await env.DB.prepare('SELECT * FROM registrations WHERE id = ? AND session_id = ?').bind(registrationId, s.id).first<Registration>();
   if (!reg || reg.kind !== 'season' || reg.status !== 'leave') throw new UserError('這位沒有請假');
-  return unleave(env, s, reg.user_id);
+  return unleave(env, s, reg.user_id, true);
 }
 
 // ---------- 點名與收費 ----------
+
+/** registrations.attended 的「臨時請假」：點名頁標的，只是紀錄，人還在正取、名額不讓給候補。 */
+export const ATTEND_LEAVE = 2;
 
 export interface AttendanceRow {
   id: string;
@@ -569,6 +770,8 @@ export interface AttendanceRow {
   kind: RegKind;
   status: RegStatus;
   attended: boolean | null;
+  /** 點名頁標的臨時請假（不算出席；臨打不算未收） */
+  onLeave: boolean;
   feeAmount: number | null;
   feePaid: boolean;
   /** 臨打報名時填的程度；沒填或季打為 null */
@@ -577,37 +780,46 @@ export interface AttendanceRow {
   defaultFee: number | null;
 }
 
-/** 點名名單：正取的人（季打在前）。 */
-export async function attendanceList(env: Env, club: Club, sessionId: string): Promise<{ session: Session; rows: AttendanceRow[] }> {
+/** 點名名單：正取的人（季打在前）；另外列出事先請假的季打（名額已讓出，只是讓點名的人知道）。 */
+export async function attendanceList(
+  env: Env,
+  club: Club,
+  sessionId: string,
+): Promise<{ session: Session; rows: AttendanceRow[]; leave: { id: string; name: string }[] }> {
   const s = await getSessionOrThrow(env, club, sessionId);
   const { results } = await env.DB.prepare(
     `SELECT r.*, COALESCE(m.nickname, u.display_name) AS name
      FROM registrations r
      JOIN users u ON u.line_user_id = r.user_id
      LEFT JOIN club_members m ON m.club_id = ? AND m.user_id = r.user_id
-     WHERE r.session_id = ? AND r.status = 'confirmed'
+     WHERE r.session_id = ? AND r.status IN ('confirmed', 'leave')
      ORDER BY r.kind DESC, r.queued_at, r.rowid`,
   )
     .bind(club.id, s.id)
     .all<Registration & { name: string }>();
   return {
     session: s,
-    rows: results.map((r) => ({
+    leave: results.filter((r) => r.status === 'leave').map((r) => ({ id: r.id, name: r.name })),
+    rows: results.filter((r) => r.status === 'confirmed').map((r) => ({
       id: r.id,
       userId: r.user_id,
       name: r.guest_name ? `${r.guest_name}（${r.name} 的朋友）` : r.name,
       kind: r.kind,
       status: r.status,
-      attended: r.attended === null ? null : !!r.attended,
+      attended: r.attended === null ? null : r.attended === 1,
+      onLeave: r.attended === ATTEND_LEAVE,
       feeAmount: r.fee_amount,
       feePaid: !!r.fee_paid,
       level: r.level,
-      defaultFee: r.kind === 'casual' ? casualFeeFor(club, r.gender) : null,
+      defaultFee: r.kind === 'casual' ? club.casual_fee : null,
     })),
   };
 }
 
-/** 記錄出席與臨打收費。勾已收時，金額沒填就帶入球團的臨打費（報名時選女生的用女生臨打費）。 */
+/**
+ * 記錄出席、臨時請假與臨打收費。勾已收時，金額沒填就帶入球團的臨打費（報名時選女生的用女生臨打費）。
+ * 臨時請假（leave）和出席互斥，都記在 attended；只是紀錄，不改報名狀態、不遞補。
+ */
 export async function setAttendance(
   env: Env,
   club: Club,
@@ -625,11 +837,15 @@ export async function setAttendance(
   let feePaid = reg.fee_paid;
   let feeAmount = reg.fee_amount;
   if (has(input, 'attended')) attended = input.attended === null ? null : input.attended ? 1 : 0;
+  if (has(input, 'leave')) {
+    if (input.leave) attended = ATTEND_LEAVE;
+    else if (attended === ATTEND_LEAVE) attended = null; // 取消請假 → 回到還沒點名
+  }
   if (has(input, 'feeAmount')) feeAmount = input.feeAmount === null || input.feeAmount === '' ? null : int(input.feeAmount, 0, 100_000, '金額');
   if (has(input, 'feePaid')) {
     if (reg.kind === 'season') throw new UserError('季打成員繳的是季費，請到季打名單登記');
     feePaid = input.feePaid ? 1 : 0;
-    if (feePaid && feeAmount === null) feeAmount = casualFeeFor(club, reg.gender);
+    if (feePaid && feeAmount === null) feeAmount = club.casual_fee;
     if (feePaid && attended === null) attended = 1; // 有收錢就是有來
   }
   await env.DB.prepare(
@@ -637,6 +853,20 @@ export async function setAttendance(
   )
     .bind(attended, feePaid, feeAmount, actorId, nowIso(), reg.id)
     .run();
+}
+
+/** 全部勾選出席：這場正取的人都記成有來（之前記成缺席的也改成出席；標了臨時請假的不動），收費不動。回傳改了幾筆。 */
+export async function setAttendanceAll(env: Env, club: Club, sessionId: string, actorId: string): Promise<number> {
+  const s = await getSessionOrThrow(env, club, sessionId);
+  if (s.status === 'cancelled') throw new UserError('這場已取消');
+  const { results } = await env.DB.prepare(
+    `UPDATE registrations SET attended = 1, fee_recorded_by = ?, updated_at = ?
+     WHERE session_id = ? AND status = 'confirmed' AND (attended IS NULL OR attended = 0)
+     RETURNING id`,
+  )
+    .bind(actorId, nowIso(), s.id)
+    .all();
+  return results.length;
 }
 
 // ---------- 成員與角色 ----------
@@ -710,7 +940,7 @@ export async function removeExternalMember(env: Env, club: Club, userId: string,
   )
     .bind(club.id, userId, localDate(now, club.timezone))
     .first<{ name: string }>();
-  if (season) throw new UserError(`他還在「${season.name}」的季打名單裡，請先到「季打」把他移出`);
+  if (season) throw new UserError(`他還在「${season.name}」的季打名單裡，請先到「管理 → 季打與時段」把他移出`);
   const out = noChanges();
   for (const { session, promoted } of await releaseLeftMember(env, club.id, userId)) out.promoted.push({ session, p: promoted });
   await env.DB.prepare('DELETE FROM club_members WHERE club_id = ? AND user_id = ?').bind(club.id, userId).run();
@@ -735,13 +965,17 @@ export async function deleteClub(env: Env, club: Club, actorRole: Role, confirmN
             (SELECT COUNT(*) FROM sessions WHERE club_id = ?1) AS sessions,
             (SELECT COUNT(*) FROM registrations WHERE session_id IN (SELECT id FROM sessions WHERE club_id = ?1)) AS registrations,
             (SELECT COUNT(*) FROM ledger_entries WHERE club_id = ?1) AS ledgerEntries,
-            (SELECT COUNT(*) FROM draws WHERE club_id = ?1) AS draws`,
+            (SELECT COUNT(*) FROM draws WHERE club_id = ?1) AS draws,
+            (SELECT COUNT(*) FROM applications WHERE club_id = ?1) AS applications`,
   )
     .bind(club.id)
     .first<Record<string, number>>();
   const del = (sql: string) => env.DB.prepare(sql).bind(club.id);
   // 同一個交易裡依外鍵順序刪：先刪參照別人的那一邊
   await env.DB.batch([
+    del('DELETE FROM application_messages WHERE application_id IN (SELECT id FROM applications WHERE club_id = ?)'),
+    del('DELETE FROM applications WHERE club_id = ?'),
+    del('DELETE FROM applicants WHERE club_id = ?'),
     del('DELETE FROM registrations WHERE session_id IN (SELECT id FROM sessions WHERE club_id = ?)'),
     del('DELETE FROM sessions WHERE club_id = ?'),
     del('DELETE FROM season_members WHERE season_id IN (SELECT id FROM seasons WHERE club_id = ?)'),
@@ -756,7 +990,8 @@ export async function deleteClub(env: Env, club: Club, actorRole: Role, confirmN
       `DELETE FROM users WHERE substr(line_user_id, 1, ?1) = ?2
          AND line_user_id NOT IN (SELECT user_id FROM club_members)
          AND line_user_id NOT IN (SELECT user_id FROM season_members)
-         AND line_user_id NOT IN (SELECT user_id FROM registrations)`,
+         AND line_user_id NOT IN (SELECT user_id FROM registrations)
+         AND line_user_id NOT IN (SELECT user_id FROM applicants WHERE user_id IS NOT NULL)`,
     ).bind(EXTERNAL_PREFIX.length, EXTERNAL_PREFIX),
   ]);
   return removed ?? {};

@@ -11,6 +11,8 @@ export interface DrawSummary {
   name: string;
   note: string | null;
   createdAt: string;
+  /** 封存的時間（列表收到最下面）；null = 沒封存 */
+  archivedAt: string | null;
   /** 已抽籤的人數（成員＋外面名單）；抽中的一定算在內 */
   drawn: number;
   won: number;
@@ -35,10 +37,12 @@ export interface DrawView {
 
 const memberEntryId = (drawId: string, userId: string) => `${drawId}_m_${userId}`;
 
-async function getDraw(env: Env, club: Club, drawId: string): Promise<{ id: string; name: string; note: string | null; created_at: string }> {
-  const d = await env.DB.prepare('SELECT id, name, note, created_at FROM draws WHERE id = ? AND club_id = ?')
+type DrawRecord = { id: string; name: string; note: string | null; created_at: string; archived_at: string | null };
+
+async function getDraw(env: Env, club: Club, drawId: string): Promise<DrawRecord> {
+  const d = await env.DB.prepare('SELECT id, name, note, created_at, archived_at FROM draws WHERE id = ? AND club_id = ?')
     .bind(drawId, club.id)
-    .first<{ id: string; name: string; note: string | null; created_at: string }>();
+    .first<DrawRecord>();
   if (!d) throw new UserError('找不到這次抽籤');
   return d;
 }
@@ -50,7 +54,7 @@ export async function createDraw(env: Env, club: Club, input: Record<string, unk
   await env.DB.prepare('INSERT INTO draws (id, club_id, name, note, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .bind(id, club.id, name, note, actorId, iso(now))
     .run();
-  return { id, name, note, createdAt: iso(now), drawn: 0, won: 0 };
+  return { id, name, note, createdAt: iso(now), archivedAt: null, drawn: 0, won: 0 };
 }
 
 export async function updateDraw(env: Env, club: Club, drawId: string, input: Record<string, unknown>): Promise<void> {
@@ -58,6 +62,14 @@ export async function updateDraw(env: Env, club: Club, drawId: string, input: Re
   const name = 'name' in input ? str(input.name, 30, '名稱')! : d.name;
   const note = 'note' in input ? str(input.note, 200, '備註', false) : d.note;
   await env.DB.prepare('UPDATE draws SET name = ?, note = ? WHERE id = ?').bind(name, note, d.id).run();
+}
+
+/** 封存或取消封存：只是收到抽籤列表最下面，裡面的紀錄照樣可以看、可以改。 */
+export async function setDrawArchived(env: Env, club: Club, drawId: string, archived: boolean, now = Date.now()): Promise<void> {
+  const d = await getDraw(env, club, drawId);
+  await env.DB.prepare('UPDATE draws SET archived_at = ? WHERE id = ?')
+    .bind(archived ? (d.archived_at ?? iso(now)) : null, d.id)
+    .run();
 }
 
 /** 刪除整次抽籤和裡面的紀錄。回傳名稱與筆數，寫進稽核紀錄用。 */
@@ -71,17 +83,17 @@ export async function deleteDraw(env: Env, club: Club, drawId: string): Promise<
   return { name: d.name, entries: (cnt.results[0] as { n: number }).n };
 }
 
-/** 這個球團的抽籤，新的在前，附上已抽籤與抽中的人數。 */
+/** 這個球團的抽籤，新的在前，附上已抽籤與抽中的人數。封存的也在裡面（archivedAt 有值），由頁面收到最下面。 */
 export async function listDraws(env: Env, club: Club): Promise<DrawSummary[]> {
   const { results } = await env.DB.prepare(
-    `SELECT d.id, d.name, d.note, d.created_at,
+    `SELECT d.id, d.name, d.note, d.created_at, d.archived_at,
             COALESCE(SUM(e.drawn), 0) AS drawn, COALESCE(SUM(e.won), 0) AS won
      FROM draws d LEFT JOIN draw_entries e ON e.draw_id = d.id
      WHERE d.club_id = ? GROUP BY d.id ORDER BY d.created_at DESC, d.rowid DESC`,
   )
     .bind(club.id)
-    .all<{ id: string; name: string; note: string | null; created_at: string; drawn: number; won: number }>();
-  return results.map((r) => ({ id: r.id, name: r.name, note: r.note, createdAt: r.created_at, drawn: r.drawn, won: r.won }));
+    .all<DrawRecord & { drawn: number; won: number }>();
+  return results.map((r) => ({ id: r.id, name: r.name, note: r.note, createdAt: r.created_at, archivedAt: r.archived_at, drawn: r.drawn, won: r.won }));
 }
 
 /**
@@ -124,7 +136,7 @@ export async function drawView(env: Env, club: Club, drawId: string): Promise<Dr
   }
   const drawn = rows.filter((r) => r.drawn).length;
   const won = rows.filter((r) => r.won).length;
-  return { draw: { id: d.id, name: d.name, note: d.note, createdAt: d.created_at, drawn, won }, rows };
+  return { draw: { id: d.id, name: d.name, note: d.note, createdAt: d.created_at, archivedAt: d.archived_at, drawn, won }, rows };
 }
 
 /**

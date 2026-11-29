@@ -16,26 +16,32 @@
 
   // 季打成員（不是管理員）看得到唯讀的帳本；管理員走「管理 → 記帳」
   App.tabs.push({ view: 'ledger', label: '帳本', show: () => !!App.state.me?.canViewLedger && !isAdmin() });
-  App.tabs.push({ view: 'a-sessions', label: '管理', show: isAdmin });
+  // 「管理」上的數字：等待確認、有新留言的臨時報名申請（/me 帶來，看場次列表時更新）
+  App.tabs.push({ view: 'a-sessions', get label() { const n = App.state.me?.applyAttention; return n ? `管理（${n}）` : '管理'; }, show: isAdmin });
   App.subtabs['a-sessions'] = [
     { view: 'a-sessions', label: '場次' },
-    { view: 'a-seasons', label: '季打' },
+    { view: 'a-seasons', label: '季打與時段' },
     { view: 'a-draws', label: '抽籤' },
     { view: 'a-ledger', label: '記帳' },
-    { view: 'a-schedules', label: '時段' },
     { view: 'a-members', label: '成員' },
     { view: 'a-settings', label: '設定' },
   ];
   App.parentOf['a-session'] = 'a-sessions';
   App.parentOf['a-attendance'] = 'a-sessions';
   App.parentOf['a-draw'] = 'a-draws';
+  App.parentOf['a-session-apply'] = 'a-sessions';
+  App.parentOf['a-season'] = 'a-seasons';
+  App.parentOf['a-apply'] = 'a-sessions';
 
   // ---------- 場次 ----------
 
   App.views['a-sessions'] = async () => {
     const { sessions } = await A('/sessions');
     const now = new Date();
-    const cards = sessions.map((s) => {
+    // 封存的（已結束、點名收費弄好的）收到最下面
+    const archived = sessions.filter((s) => s.archived_at);
+    App.state.me.applyAttention = sessions.reduce((n, s) => n + s.apply_attention, 0);
+    const cards = sessions.filter((s) => !s.archived_at).map((s) => {
       const live = s.status !== 'cancelled' && s.status !== 'done';
       const started = new Date(s.start_at) <= now;
       return `
@@ -49,6 +55,7 @@
           ${live && !started ? `<button data-act="aSession" data-sid="${esc(s.id)}">名單管理</button>` : ''}
           ${live && !started ? `<button data-act="aCapacity" data-sid="${esc(s.id)}" data-cap="${s.capacity}">調整上限</button>` : ''}
           ${live ? `<button data-act="aCourt" data-sid="${esc(s.id)}" data-court="${esc(s.court_no ?? '')}">第幾場地</button>` : ''}
+          ${(live && !started) || s.applications ? `<button class="${s.apply_attention ? 'primary' : ''}" data-act="aSessionApply" data-sid="${esc(s.id)}">臨時申請${s.apply_attention ? `（${s.apply_attention}）` : ''}</button>` : ''}
           ${live && !started ? `<button class="danger" data-act="aCancelSession" data-sid="${esc(s.id)}">取消場次</button>` : ''}
         </div>
       </section>`;
@@ -70,7 +77,19 @@
           </form>
         </details>
       </section>
-      ${cards.join('') || '<div class="card empty">近期沒有場次。到「時段」新增每週時段後會自動產生。</div>'}`;
+      ${cards.join('') || (archived.length ? '' : '<div class="card empty">近期沒有場次。到「季打與時段」新增每週時段後會自動產生。</div>')}
+      ${archived.length ? `
+      <section class="card">
+        <details class="fold">
+          <summary>已封存的場次（${archived.length}）</summary>
+          <div class="mine">${archived.map((s) => `
+            <div class="item"><span>${fmt(s.start_at)}–${timeOnly(s.end_at)}</span>
+              <span class="check">
+                <button class="small" data-act="aAttendance" data-sid="${esc(s.id)}">點名收費</button>
+                <button class="small" data-act="aArchiveSession" data-sid="${esc(s.id)}" data-on="0">取消封存</button></span></div>`).join('')}</div>
+          <div class="hint" style="margin-top:8px">結束超過兩週的場次不會列出，封存的也一樣。</div>
+        </details>
+      </section>` : ''}`;
   };
 
   App.forms.aExtra = async (fd) => {
@@ -84,6 +103,7 @@
   Object.assign(App.actions, {
     aAttendance(d) { App.go('a-attendance', { sid: d.sid }); },
     aSession(d) { App.go('a-session', { sid: d.sid }); },
+    aSessionApply(d) { App.go('a-session-apply', { sid: d.sid }); },
     async aCapacity(d) {
       const v = prompt('新的人數上限', d.cap);
       if (v === null || v.trim() === '') return;
@@ -127,8 +147,8 @@
         <form class="grid" data-form="aRegisterFor" data-sid="${esc(s.id)}">
           ${field('成員', `<select name="userId" required><option value="">選擇成員</option>${members.map((m) => `<option value="${esc(m.userId)}">${esc(memberName(m))}</option>`).join('')}</select>`, true)}
           ${field('朋友名字（幫朋友報才填）', input('guestName', ''), true)}
-          ${feeByGender() ? field('臨打費', feeSelect(false)) : ''}
-          ${field('程度（可不填）', levelSelect(), !feeByGender())}
+          ${feeChoices() ? field('臨打費', feeSelect(false)) : ''}
+          ${field('程度（可不填）', levelSelect(), !feeChoices())}
           <div class="full hint">不受報名開放與截止時間限制，名額滿了會排候補。</div>
           <div class="full"><button class="primary" type="submit">報名</button></div>
         </form>
@@ -154,109 +174,231 @@
   // ---------- 點名與收費 ----------
 
   App.views['a-attendance'] = async ({ sid }) => {
-    const { session: s, rows, casualFee, casualFeeFemale } = await A(`/sessions/${enc(sid)}/attendance`);
-    const byGender = casualFeeFemale != null && casualFeeFemale !== casualFee;
+    const { session: s, rows, leave, casualFee, casualFees } = await A(`/sessions/${enc(sid)}/attendance`);
+    // 報名時選了有說明的價錢（例如學生），名字旁邊標出來，收錢時看得到
+    const feeNote = (r) => { const o = r.feeAmount != null && casualFees.length > 1 && casualFees.find((x) => x.amount === r.feeAmount && x.label); return o ? `<span class="hint">（${esc(o.label)}）</span>` : ''; };
     const casual = rows.filter((r) => r.kind === 'casual');
     const paid = casual.filter((r) => r.feePaid);
+    const due = casual.filter((r) => !r.onLeave || r.feePaid); // 臨時請假的臨打不算要收的，除非真的收了
     const total = paid.reduce((n, r) => n + (r.feeAmount ?? 0), 0);
     const present = rows.filter((r) => r.attended).length;
+    const onLeave = rows.filter((r) => r.onLeave).length;
+    const unchecked = rows.filter((r) => r.attended === null && !r.onLeave).length;
+    // 和記帳的未收同一個算法：缺席、請假又沒收錢的不算
+    const unpaid = casual.filter((r) => !r.feePaid && !r.onLeave && r.attended !== false).length;
+    const sid_ = esc(s.id);
+    const box = (change, r, on, label = '') =>
+      `<input type="checkbox" data-change="${change}" data-sid="${sid_}" data-rid="${esc(r.id)}" ${on ? 'checked' : ''}>${label}`;
     const line = (r) => `
       <div class="item">
-        <label class="check"><input type="checkbox" data-change="aAttended" data-sid="${esc(s.id)}" data-rid="${esc(r.id)}" ${r.attended ? 'checked' : ''}>
-          ${esc(r.name)}${r.kind === 'season' ? '<span class="hint">（季）</span>' : ''}${levelTag(r)}</label>
-        ${r.kind === 'casual' ? `<span class="check">
-          <input class="fee" type="number" min="0" inputmode="numeric" placeholder="${r.defaultFee}" value="${r.feeAmount ?? ''}" data-change="aFeeAmount" data-sid="${esc(s.id)}" data-rid="${esc(r.id)}">
-          <label class="check"><input type="checkbox" data-change="aFeePaid" data-sid="${esc(s.id)}" data-rid="${esc(r.id)}" ${r.feePaid ? 'checked' : ''}>已收</label></span>` : ''}
+        <label class="check">${box('aAttended', r, r.attended)}
+          ${esc(r.name)}${r.kind === 'season' ? '<span class="hint">（季）</span>' : feeNote(r)}${levelTag(r)}</label>
+        <span class="check">
+          ${r.kind === 'casual' ? `<input class="fee" type="number" min="0" inputmode="numeric" placeholder="${r.defaultFee}" value="${r.feeAmount ?? ''}" data-change="aFeeAmount" data-sid="${sid_}" data-rid="${esc(r.id)}">
+          <label class="check">${box('aFeePaid', r, r.feePaid, '已收')}</label>` : ''}
+          <label class="check">${box('aLeaveMark', r, r.onLeave, '請假')}</label></span>
       </div>`;
     return `
-      <div><button data-act="back" data-view="a-sessions">← 返回</button></div>
+      <div class="row"><button data-act="back" data-view="a-sessions">← 返回</button>
+        ${s.archived_at ? `<button data-act="aArchiveSession" data-sid="${sid_}" data-on="0">取消封存</button>`
+          : s.status === 'done' ? `<button data-act="aArchiveSession" data-sid="${sid_}" data-on="1" data-unchecked="${unchecked}" data-unpaid="${unpaid}">封存</button>` : ''}</div>
       <section class="card">
         <div class="row"><div class="when">${fmt(s.start_at)}</div><span class="badge ${s.status}">${STATUS[s.status]}</span></div>
-        <div class="meta">出席 ${present}/${rows.length} ・ 臨打已收 ${paid.length}/${casual.length} 人，共 <span class="total">$${total}</span></div>
+        ${s.archived_at ? '<div class="hint">這場已封存，不會出現在場次列表；要找的話在列表最下面的「已封存的場次」。</div>' : ''}
+        <div class="row"><div class="meta">出席 ${present}/${rows.length}${onLeave ? ` ・ 請假 ${onLeave}` : ''} ・ 臨打已收 ${paid.length}/${due.length} 人，共 <span class="total">$${total}</span></div>
+          ${rows.some((r) => !r.attended && !r.onLeave) ? `<button class="small" data-act="aAttendAll" data-sid="${sid_}">全部勾選</button>` : ''}</div>
         <div class="mine">${rows.map(line).join('') || '<div class="empty">這場沒有正取名單</div>'}</div>
-        <div class="hint" style="margin-top:10px">勾「出席」記錄有來；臨打勾「已收」時金額沒填就帶入臨打費${byGender ? `（報名時選女生的 $${casualFeeFemale}，其他 $${casualFee}），金額可以直接改` : ` $${casualFee}`}。季費到「季打」分頁登記。</div>
+        ${leave.length ? `<div class="hint" style="margin-top:10px">事先請假的季打（名額已讓出）：${leave.map((r) => esc(r.name)).join('、')}</div>` : ''}
+        <div class="hint" style="margin-top:10px">勾「出席」記錄有來，可以先按「全部勾選」再取消沒來的；臨時沒來的勾「請假」，只是記錄，名額不會讓給候補，臨打也不算未收。${casualFees.length > 1 ? '臨打的金額是報名時選的價錢；沒選的' : '臨打'}勾「已收」時帶入預設的臨打費 $${casualFee}，金額可以直接改。季費到「季打與時段」的季期裡登記。${s.status === 'done' && !s.archived_at ? '這場已結束，點名收費弄好後可以按上面的「封存」，場次列表就不會再列出這場。' : ''}</div>
       </section>`;
+  };
+
+  App.actions.aArchiveSession = async (d) => {
+    const on = d.on === '1';
+    if (on) {
+      const left = [+d.unchecked && `${d.unchecked} 人還沒點名`, +d.unpaid && `${d.unpaid} 位臨打沒勾已收（記帳一樣算未收）`].filter(Boolean);
+      if (left.length && !confirm(`這場還有${left.join('、')}。確定封存？`)) return;
+    }
+    await A(`/sessions/${enc(d.sid)}/archive`, { archived: on });
+    toast(on ? '已封存，在場次列表最下面的「已封存的場次」找得到' : '已取消封存');
+    if (on) App.go('a-sessions');
+  };
+
+  App.actions.aAttendAll = async (d) => {
+    const { updated } = await A(`/sessions/${enc(d.sid)}/attendance`, {});
+    toast(updated ? `已勾選 ${updated} 人出席` : '都已經勾選了');
   };
 
   Object.assign(App.changes, {
     aAttended: (el, d) => A(`/sessions/${enc(d.sid)}/attendance/${enc(d.rid)}`, { attended: el.checked }),
+    aLeaveMark: (el, d) => A(`/sessions/${enc(d.sid)}/attendance/${enc(d.rid)}`, { leave: el.checked }),
     aFeePaid: (el, d) => A(`/sessions/${enc(d.sid)}/attendance/${enc(d.rid)}`, { feePaid: el.checked }),
     aFeeAmount: (el, d) => A(`/sessions/${enc(d.sid)}/attendance/${enc(d.rid)}`, { feeAmount: el.value === '' ? null : Number(el.value) }),
   });
 
   // ---------- 季期與季打名單 ----------
 
+  // 季打與時段（使用者 2026-11-16 要求放在一起設定）：季期綁在每週時段上，季打成員只佔那個時段的場次。
+  // 列表是每個時段一張卡片、底下列它的季期；點季期進去（a-season）才是季打名單、季費、已繳。
+  const slotLabel = (sc) => `每週${WEEKDAYS[sc.weekday]} ${esc(sc.start_time)}–${esc(sc.end_time)}`;
+
+  function seasonRow(se, today) {
+    const exempt = se.members.filter((m) => m.feeExempt).length;
+    const paid = se.members.filter((m) => m.feePaid && !m.feeExempt).length;
+    const current = se.start_date <= today && today <= se.end_date;
+    return `
+      <div class="item"><span>${esc(se.name)}${current ? ' <span class="badge open">進行中</span>' : ''}
+        <br><span class="hint">${esc(se.start_date)} – ${esc(se.end_date)} ・ 季費 $${se.fee} ・ 季打 ${se.members.length} 人 ・ 已繳 ${paid}/${se.members.length - exempt}</span></span>
+        <button class="small" data-act="aSeasonOpen" data-id="${esc(se.id)}">打開</button></div>`;
+  }
+
   App.views['a-seasons'] = async () => {
-    const [{ seasons }, { members }] = await Promise.all([A('/seasons'), A('/members')]);
-    const today = new Date().toISOString().slice(0, 10);
-    const card = (se) => {
-      const inSeason = new Set(se.members.map((m) => m.userId));
-      const others = members.filter((m) => !inSeason.has(m.userId));
-      const exempt = se.members.filter((m) => m.feeExempt).length; // 不收季費的人（例如教練）不算進已繳人數
-      const paid = se.members.filter((m) => m.feePaid && !m.feeExempt).length;
-      const current = se.start_date <= today && today <= se.end_date;
+    const [{ seasons }, { schedules }] = await Promise.all([A('/seasons'), A('/schedules')]);
+    const today = localDateStr(new Date().toISOString());
+    const rows = (list) => list.map((se) => seasonRow(se, today)).join('');
+    const card = (sc) => {
+      const mine = seasons.filter((se) => se.schedule_id === sc.id);
+      const live = mine.filter((se) => !se.archived_at);
+      const archived = mine.filter((se) => se.archived_at); // 結束後封存的季期收起來
+      // 一鍵新增下一季：照這個時段最後一季（封存的也算）複製，日期接在它後面
+      const last = mine.reduce((a, se) => (!a || se.end_date > a.end_date ? se : a), null);
+      const nextBtn = sc.active && last ? `
+        <div class="actions"><button data-act="aSeasonNext" data-id="${esc(last.id)}" data-from="${esc(last.name)}" data-name="${esc(last.next.name)}"
+          data-start="${esc(last.next.startDate)}" data-end="${esc(last.next.endDate)}" data-fee="${last.fee}" data-count="${last.members.length}"
+          data-exempt="${last.members.filter((m) => m.feeExempt).length}">＋ 一鍵新增下一季：${esc(last.next.name)}（${esc(last.next.startDate)} – ${esc(last.next.endDate)}）</button></div>` : '';
       return `
       <section class="card">
-        <div class="row"><h2>${esc(se.name)}</h2>${current ? '<span class="badge open">進行中</span>' : ''}</div>
-        <div class="meta">${esc(se.start_date)} – ${esc(se.end_date)} ・ 季費 $${se.fee} ・ 已繳 ${paid}/${se.members.length - exempt}${exempt ? ` ・ 免季費 ${exempt} 人` : ''}</div>
-        <div class="mine">
-          ${se.members.map((m) => `
-            <div class="item"><span>${esc(m.name)}${m.external ? '<span class="hint">（非 LINE）</span>' : ''}</span>
-              <span class="check">
-                ${m.feeExempt ? '' : `<label class="check"><input type="checkbox" data-change="aSeasonFee" data-season="${esc(se.id)}" data-uid="${esc(m.userId)}" ${m.feePaid ? 'checked' : ''}>已繳</label>`}
-                <label class="check"><input type="checkbox" data-change="aSeasonExempt" data-season="${esc(se.id)}" data-uid="${esc(m.userId)}" ${m.feeExempt ? 'checked' : ''}>免季費</label>
-                <button class="small" data-act="aSeasonRemove" data-season="${esc(se.id)}" data-uid="${esc(m.userId)}" data-name="${esc(m.name)}">移出</button>
-              </span></div>`).join('') || '<div class="empty">還沒有季打成員</div>'}
-        </div>
-        <details style="margin-top:12px">
-          <summary>＋ 加入季打成員</summary>
-          ${others.length ? `<form data-form="aSeasonAdd" data-season="${esc(se.id)}">
-            <div class="mine">${others.map((m) => `<label class="check"><input type="checkbox" name="userIds" value="${esc(m.userId)}">${esc(memberName(m))}</label>`).join('')}</div>
-            <div class="hint" style="margin:8px 0">加入後會立即在這季還沒開打的場次佔位；名額滿時，最後報名的臨打會改為候補。</div>
-            <button class="primary" type="submit">加入</button>
-          </form>` : '<div class="empty">所有成員都已在名單中。沒看到的人請他先在群組輸入「選單」。</div>'}
-        </details>
-        <details style="margin-top:8px">
-          <summary>＋ 加入不在 LINE 上的人（例如教練）</summary>
-          <form class="grid" data-form="aSeasonAddExternal" data-season="${esc(se.id)}">
-            ${field('名字', input('name', '', 'maxlength="20" required'), true)}
-            <div class="full hint">會佔一個季打名額、出現在名單上，和其他人一樣要繳季費；不收的話，加入後在名單上勾「免季費」。他沒辦法自己操作，請假、銷假由管理員代為處理（報名頁的場次卡片或「場次 → 名單管理」）。</div>
-            <div class="full"><button class="primary" type="submit">加入</button></div>
-          </form>
-        </details>
-        <details style="margin-top:8px">
-          <summary>修改名稱或季費</summary>
-          <form class="grid" data-form="aSeasonEdit" data-season="${esc(se.id)}">
-            ${field('名稱', input('name', se.name, 'required'))}
-            ${field('季費', `<input type="number" name="fee" min="0" value="${se.fee}" required>`)}
-            <div class="full"><button type="submit">儲存</button></div>
-          </form>
-        </details>
-      </section>`;
-    };
-    return `
-      <section class="card">
-        <details ${seasons.length ? '' : 'open'}>
-          <summary>＋ 新增季期</summary>
-          <form class="grid" data-form="aSeasonCreate">
+        <div class="row"><div class="when">${slotLabel(sc)}</div>
+          <span class="badge ${sc.active ? 'open' : ''}">${sc.active ? '使用中' : '已停用'}</span></div>
+        <div class="meta">${dots(place(sc.venue || '未填場地', sc.court_no), `${sc.courts} 面場`, `上限 ${sc.capacity} 人`)}</div>
+        <div class="meta" style="margin-top:12px">季期（季打成員只佔這個時段的場次）</div>
+        <div class="mine">${rows(live) || '<div class="empty">還沒有季期</div>'}</div>
+        ${archived.length ? `<details class="fold" style="margin-top:8px"><summary>已封存的季期（${archived.length}）</summary><div class="mine">${rows(archived)}</div></details>` : ''}
+        ${nextBtn}
+        ${sc.active ? `
+        <details style="margin-top:12px" ${mine.length ? '' : 'open'}>
+          <summary>＋ ${mine.length ? '自己填日期新增季期' : '新增這個時段的季期'}</summary>
+          <form class="grid" data-form="aSeasonCreate" data-schedule="${esc(sc.id)}">
             ${field('名稱', input('name', '', 'required placeholder="例如 2027 第一季"'), true)}
             ${field('開始日期', '<input type="date" name="startDate" required>')}
             ${field('結束日期', '<input type="date" name="endDate" required>')}
             ${field('季費', '<input type="number" name="fee" min="0" value="0" required>', true)}
-            <div class="full hint">日期含頭尾，不能和其他季期重疊。建立後日期就不能改。</div>
+            <div class="full hint">日期含頭尾，不能和這個時段的其他季期重疊；建立後日期就不能改。建好後在季期裡加入季打成員。</div>
+            <div class="full"><button class="primary" type="submit">建立</button></div>
+          </form>
+        </details>
+        <details style="margin-top:8px"><summary>修改時段</summary>
+          <form class="grid" data-form="aScheduleEdit" data-id="${esc(sc.id)}">
+            ${scheduleForm(sc)}
+            <div class="full hint">已排好、還沒開打的場次會一起更新。某一週的場地不同，到「場次」改那一場的「第幾場地」。要換星期請停用後新增。</div>
+            <div class="full"><button type="submit">儲存</button></div>
+          </form></details>` : ''}
+        <div class="actions">
+          <button class="${sc.active ? 'danger' : ''}" data-act="aScheduleActive" data-id="${esc(sc.id)}" data-active="${sc.active ? '0' : '1'}">${sc.active ? '停用時段' : '重新啟用'}</button>
+        </div>
+      </section>`;
+    };
+    // 2026-11-16 之前、有多個時段的球團留下的季期：沒綁時段，季打成員佔每個時段的場次
+    const shared = seasons.filter((se) => !se.schedule_id);
+    return `
+      <section class="card">
+        <details ${schedules.length ? '' : 'open'}>
+          <summary>＋ 新增每週時段</summary>
+          <form class="grid" data-form="aScheduleCreate">
+            ${scheduleForm(null)}
+            <div class="full hint">建立後會自動排好未來 4 週的場次。季期與季打名單建在時段底下。</div>
             <div class="full"><button class="primary" type="submit">建立</button></div>
           </form>
         </details>
       </section>
-      ${seasons.map(card).join('')}`;
+      ${schedules.map(card).join('') || '<div class="card empty">還沒有每週時段。先新增時段，再在時段底下建立季期與季打名單。</div>'}
+      ${shared.length ? `
+      <section class="card">
+        <h2>所有時段共用的季期</h2>
+        <div class="hint">之前建立、沒有指定時段的季期：季打成員佔每個時段的場次。</div>
+        <div class="mine">${rows(shared)}</div>
+      </section>` : ''}`;
+  };
+  App.actions.aSeasonOpen = (d) => App.go('a-season', { id: d.id });
+  App.actions.aSeasonNext = async (d) => {
+    const exempt = +d.exempt ? `（其中 ${d.exempt} 位免季費）` : '';
+    if (!confirm(`新增「${d.name}」${d.start} – ${d.end}？\n\n照「${d.from}」複製：同一個時段、季費 $${d.fee}、${d.count} 位季打成員${exempt}。已繳和個人調整過的季費不會複製。名稱建好後可以改。`)) return;
+    const r = await A(`/seasons/${enc(d.id)}/next`, {});
+    toast(`已新增「${r.season.name}」，複製 ${r.members} 位季打成員${r.skipped ? `（${r.skipped} 位已不在球團，略過）` : ''}${changesText(r)}`);
+    App.go('a-season', { id: r.season.id });
   };
 
-  App.forms.aSeasonCreate = async (fd) => {
-    await A('/seasons', { name: fd.get('name'), startDate: fd.get('startDate'), endDate: fd.get('endDate'), fee: num(fd, 'fee') });
-    toast('已建立季期');
+  // 一個季期：季打名單、季費、已繳、免季費、封存
+  App.views['a-season'] = async ({ id }) => {
+    const [{ seasons }, { members }, { schedules }] = await Promise.all([A('/seasons'), A('/members'), A('/schedules')]);
+    const se = seasons.find((x) => x.id === id);
+    if (!se) throw new Error('找不到這個季期');
+    const today = localDateStr(new Date().toISOString());
+    const sc = schedules.find((x) => x.id === se.schedule_id);
+    const active = schedules.filter((x) => x.active);
+    const canMove = !se.session_count && active.length > 0; // 還沒有排好的場次才能改時段
+    const inSeason = new Set(se.members.map((m) => m.userId));
+    const others = members.filter((m) => !inSeason.has(m.userId));
+    const exempt = se.members.filter((m) => m.feeExempt).length; // 不收季費的人（例如教練）不算進已繳人數
+    const paid = se.members.filter((m) => m.feePaid && !m.feeExempt);
+    const unpaid = se.members.length - exempt - paid.length;
+    const current = se.start_date <= today && today <= se.end_date;
+    const archiveBtn = se.archived_at
+      ? `<button class="small" data-act="aSeasonArchive" data-season="${esc(se.id)}" data-on="0">取消封存</button>`
+      : se.end_date < today ? `<button class="small" data-act="aSeasonArchive" data-season="${esc(se.id)}" data-on="1" data-unpaid="${unpaid}">封存</button>` : '';
+    const body = `
+    <section class="card">
+      <div class="row"><h2>${esc(se.name)}</h2>${current ? '<span class="badge open">進行中</span>' : archiveBtn}</div>
+      <div class="meta">${sc ? slotLabel(sc) : '所有時段共用'} ・ ${esc(se.start_date)} – ${esc(se.end_date)} ・ 季費 $${se.fee} ・ 已繳 ${paid.length}/${se.members.length - exempt}${paid.length ? `，共 ${money(paid.reduce((n, m) => n + m.fee, 0))}` : ''}${exempt ? ` ・ 免季費 ${exempt} 人` : ''}</div>
+      <div class="mine">
+        ${se.members.map((m) => `
+          <div class="item wrap"><span>${esc(m.name)}${m.external ? '<span class="hint">（非 LINE）</span>' : ''}</span>
+            <span class="check">
+              ${m.feeExempt ? '' : `<input class="fee" type="number" min="0" inputmode="numeric" value="${m.fee}" aria-label="${esc(m.name)} 的季費" data-change="aSeasonAmount" data-season="${esc(se.id)}" data-uid="${esc(m.userId)}">
+              <label class="check"><input type="checkbox" data-change="aSeasonFee" data-season="${esc(se.id)}" data-uid="${esc(m.userId)}" ${m.feePaid ? 'checked' : ''}>已繳</label>`}
+              <label class="check"><input type="checkbox" data-change="aSeasonExempt" data-season="${esc(se.id)}" data-uid="${esc(m.userId)}" ${m.feeExempt ? 'checked' : ''}>免季費</label>
+              <button class="small" data-act="aSeasonRemove" data-season="${esc(se.id)}" data-uid="${esc(m.userId)}" data-name="${esc(m.name)}">移出</button>
+            </span></div>`).join('') || '<div class="empty">還沒有季打成員</div>'}
+      </div>
+      ${se.members.length > exempt ? '<div class="hint" style="margin-top:8px">「已繳」旁邊的金額預設是季費，個別的人可以直接改（例如半季加入）；清空就回到季費。記帳依每個人的金額計算。</div>' : ''}
+      ${se.archived_at ? '<div class="hint" style="margin-top:4px">這季已封存，收在時段底下的「已封存的季期」；名單、已繳照樣可以改。</div>' : ''}
+      <details style="margin-top:12px">
+        <summary>＋ 加入季打成員</summary>
+        ${others.length ? `<form data-form="aSeasonAdd" data-season="${esc(se.id)}">
+          <div class="mine">${others.map((m) => `<label class="check"><input type="checkbox" name="userIds" value="${esc(m.userId)}">${esc(memberName(m))}</label>`).join('')}</div>
+          <div class="hint" style="margin:8px 0">加入後會立即在這季還沒開打的場次佔位（${sc ? `只有${slotLabel(sc)}這個時段` : '每個時段'}）；名額滿時，最後報名的臨打會改為候補。</div>
+          <button class="primary" type="submit">加入</button>
+        </form>` : '<div class="empty">所有成員都已在名單中。沒看到的人請他先在群組輸入「選單」。</div>'}
+      </details>
+      <details style="margin-top:8px">
+        <summary>＋ 加入不在 LINE 上的人（例如教練）</summary>
+        <form class="grid" data-form="aSeasonAddExternal" data-season="${esc(se.id)}">
+          ${field('名字', input('name', '', 'maxlength="20" required'), true)}
+          <div class="full hint">會佔一個季打名額、出現在名單上，和其他人一樣要繳季費；不收的話，加入後在名單上勾「免季費」。他沒辦法自己操作，請假、銷假由管理員代為處理（報名頁的場次卡片或「場次 → 名單管理」）。</div>
+          <div class="full"><button class="primary" type="submit">加入</button></div>
+        </form>
+      </details>
+      <details style="margin-top:8px">
+        <summary>修改名稱${canMove ? '、季費或時段' : '或季費'}</summary>
+        <form class="grid" data-form="aSeasonEdit" data-season="${esc(se.id)}">
+          ${field('名稱', input('name', se.name, 'required'))}
+          ${field('季費', `<input type="number" name="fee" min="0" value="${se.fee}" required>`)}
+          ${canMove ? `${field('時段', `<select name="scheduleId">${active.map((x) => `<option value="${esc(x.id)}" ${x.id === se.schedule_id ? 'selected' : ''}>${slotLabel(x)}</option>`).join('')}</select>`, true)}
+          <div class="full hint">這季還沒有排好的場次，還可以改時段；排好之後就不能改了。</div>` : ''}
+          <div class="full"><button type="submit">儲存</button></div>
+        </form>
+      </details>
+    </section>`;
+    return `<div><button data-act="back" data-view="a-seasons">← 返回</button></div>${body}`;
+  };
+
+  App.forms.aSeasonCreate = async (fd, d) => {
+    const { season } = await A('/seasons', { name: fd.get('name'), startDate: fd.get('startDate'), endDate: fd.get('endDate'), fee: num(fd, 'fee'), scheduleId: d.schedule });
+    toast('已建立季期，接著加入季打成員');
+    App.go('a-season', { id: season.id });
   };
   App.forms.aSeasonEdit = async (fd, d) => {
-    await A(`/seasons/${enc(d.season)}`, { name: fd.get('name'), fee: num(fd, 'fee') });
+    await A(`/seasons/${enc(d.season)}`, { name: fd.get('name'), fee: num(fd, 'fee'), ...(fd.get('scheduleId') ? { scheduleId: fd.get('scheduleId') } : {}) });
     toast('已儲存');
   };
   App.forms.aSeasonAdd = async (fd, d) => {
@@ -271,11 +413,138 @@
     toast(`已加入 ${name}${changesText(r)}`);
   };
   App.changes.aSeasonFee = (el, d) => A(`/seasons/${enc(d.season)}/members/${enc(d.uid)}/fee`, { paid: el.checked });
+  App.changes.aSeasonAmount = async (el, d) => {
+    const { fee } = await A(`/seasons/${enc(d.season)}/members/${enc(d.uid)}/amount`, { amount: el.value === '' ? null : Number(el.value) });
+    toast(el.value === '' ? `已回到季費 $${fee}` : `已改為 $${fee}`);
+  };
+  App.actions.aSeasonArchive = async (d) => {
+    const on = d.on === '1';
+    if (on && +d.unpaid && !confirm(`這季還有 ${d.unpaid} 人沒繳季費（記帳一樣算未收）。確定封存？`)) return;
+    await A(`/seasons/${enc(d.season)}/archive`, { archived: on });
+    toast(on ? '已封存，收在時段底下的「已封存的季期」' : '已取消封存');
+  };
   App.changes.aSeasonExempt = (el, d) => A(`/seasons/${enc(d.season)}/members/${enc(d.uid)}/exempt`, { exempt: el.checked });
   App.actions.aSeasonRemove = async (d) => {
     if (!confirm(`把 ${d.name} 移出這季？還沒開打的場次會取消他的名額。`)) return;
     const r = await A(`/seasons/${enc(d.season)}/members/${enc(d.uid)}/remove`, {});
     toast(`已移出${changesText(r)}`);
+  };
+
+  // ---------- 臨時報名申請（不在群組的人用公開連結申請，在這裡來回留言、確認加入） ----------
+
+  const APPLY_STATUS = { pending: '等待確認', accepted: '已確認', declined: '已婉拒', withdrawn: '對方已取消' };
+  const regText = (r) => (!r ? '' : r.status === 'confirmed' ? '正取' : r.status === 'waitlist' ? `候補第 ${r.position} 位` : '報名已取消');
+  const applyWho = (a) => `${esc(a.name)}${a.level ? `<span class="lv">${a.level}級</span>` : ''}`;
+  const applyMeta = (a) => dots(
+    a.session.status === 'cancelled' && '場次已取消',
+    feeChoices() && a.feeAmount != null && `臨打費 ${esc(feeText(App.state.me.club.casualFees.find((o) => o.amount === a.feeAmount) || { amount: a.feeAmount, label: null }))}`,
+    a.acceptedBefore ? `之前來過 ${a.acceptedBefore} 次` : '第一次申請',
+  );
+
+  // 某一場的臨時申請：這一場專用的公開連結（場次報名中才收申請）＋這一場的申請清單
+  App.views['a-session-apply'] = async ({ sid }) => {
+    const { session: s, applications } = await A(`/sessions/${enc(sid)}/applications`);
+    const link = `${location.origin}/apply?club=${enc(App.state.clubId)}&s=${enc(s.id)}`;
+    const started = new Date(s.start_at) <= new Date();
+    const state = s.status === 'open' && !started
+      ? '這一場報名中，對方現在就能申請。'
+      : s.status === 'scheduled'
+        ? `這一場還沒開放報名：連結可以先貼，${fmt(s.reg_open_at)} 開放後對方才能送出申請。`
+        : '這一場已經不收申請了；已經在申請的人照樣可以留言。';
+    const card = (a) => `
+      <section class="card">
+        <div class="row"><h2>${applyWho(a)}</h2>
+          <span class="check">${a.unread ? `<span class="badge open">新留言 ${a.unread}</span>` : ''}<span class="badge ${a.status === 'pending' ? 'open' : ''}">${APPLY_STATUS[a.status]}</span></span></div>
+        <div class="meta">${applyMeta(a)}</div>
+        ${a.lastMessage ? `<div class="note meta" style="margin-top:6px">${a.lastMessage.author === 'admin' ? '管理員：' : a.lastMessage.author === 'system' ? '' : `${esc(a.name)}：`}${esc(a.lastMessage.body.length > 60 ? `${a.lastMessage.body.slice(0, 60)}…` : a.lastMessage.body)}</div>` : ''}
+        <div class="actions"><button data-act="aApplyOpen" data-id="${esc(a.id)}">${a.status === 'pending' ? '留言／確認' : '打開'}</button></div>
+      </section>`;
+    return `
+      <div><button data-act="back" data-view="a-sessions">← 返回</button></div>
+      <section class="card">
+        <div class="row"><div class="when">${fmt(s.start_at)}–${timeOnly(s.end_at)}</div><span class="badge ${s.status}">${STATUS[s.status]}</span></div>
+        <div class="meta">${place(s.venue, s.court_no)}</div>
+        <h2 style="margin-top:12px">臨時申請連結</h2>
+        <input id="applyLink" readonly value="${esc(link)}">
+        <div class="actions"><button data-act="aApplyCopy">複製連結</button></div>
+        <div class="hint" style="margin-top:8px">${state}把連結貼到 FB 社團等地方，對方不用 LINE，填名字就能申請這一場；你們在這裡來回留言（不經過 LINE、不推播，對方打開頁面才看得到），按「確認加入」才會報名。對方看得到這一場的時間、地點、剩幾個名額，以及臨打費、球團規則，看不到名單。</div>
+      </section>
+      ${applications.map(card).join('') || '<div class="card empty">這一場還沒有人申請</div>'}`;
+  };
+
+  App.actions.aApplyCopy = async () => {
+    const el = $('applyLink');
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(el.value);
+      ok = true;
+    } catch {
+      try { el.select(); ok = document.execCommand('copy'); } catch { /* 下面提示手動複製 */ }
+    }
+    toast(ok ? '已複製這一場的申請連結' : '無法自動複製，請長按連結全選後複製');
+    return App.KEEP;
+  };
+  App.actions.aApplyOpen = (d) => App.go('a-apply', { id: d.id });
+
+  const applyThread = (messages, name) => messages.map((x) => {
+    if (x.author === 'system') return `<div class="msg sys">${esc(x.body)}・${fmt(x.createdAt)}</div>`;
+    const who = x.author === 'admin' ? `${esc(x.authorName || '管理員')}` : esc(name);
+    return `<div class="msg${x.author === 'admin' ? ' me' : ''}"><span class="who">${who}・${fmt(x.createdAt)}</span>${esc(x.body)}</div>`;
+  }).join('') || '<div class="hint">還沒有留言</div>';
+
+  App.views['a-apply'] = async ({ id }) => {
+    const { application: a, messages, registration } = await A(`/applications/${enc(id)}`);
+    const canDecide = a.status === 'pending' && a.session.status !== 'cancelled' && new Date(a.session.startAt) > new Date();
+    // 開著的時候定時更新留言（只換留言區，不動正在打的字）
+    let seen = messages.length;
+    App.poll = setInterval(async () => {
+      if (document.hidden || !$('apThread')) return;
+      try {
+        const r = await A(`/applications/${enc(id)}`);
+        if (r.messages.length !== seen) {
+          seen = r.messages.length;
+          $('apThread').innerHTML = applyThread(r.messages, a.name);
+        }
+      } catch { /* 下一輪再試 */ }
+    }, 15_000);
+    return `
+      <div><button data-act="back" data-view="a-session-apply" data-sid="${esc(a.session.id)}">← 返回</button></div>
+      <section class="card">
+        <div class="row"><h2>${applyWho(a)}</h2><span class="badge ${a.status === 'pending' ? 'open' : ''}">${APPLY_STATUS[a.status]}${registration ? `：${regText(registration)}` : ''}</span></div>
+        <div class="meta">申請 ${fmt(a.session.startAt)}–${timeOnly(a.session.endAt)}${applyMeta(a) ? ` ・ ${applyMeta(a)}` : ''}</div>
+        <div class="meta">${place(a.session.venue, a.session.courtNo)}</div>
+        ${canDecide ? `
+        <div class="actions">
+          <button class="primary" data-act="aApplyAccept" data-id="${esc(a.id)}" data-name="${esc(a.name)}">確認加入</button>
+          <button data-act="aApplyDecline" data-id="${esc(a.id)}" data-name="${esc(a.name)}">婉拒</button>
+        </div>
+        <div class="hint" style="margin-top:8px">確認加入會直接報名這一場（不受報名開放、截止時間限制；名額滿了排候補），名單上和其他臨打一樣，點名收費照常。不推播。</div>` : ''}
+        ${a.status === 'accepted' ? '<div class="hint" style="margin-top:8px">要取消他的報名，到「場次 → 名單管理」。對方也可以在申請頁自己取消。</div>' : ''}
+      </section>
+      <section class="card">
+        <h2>留言</h2>
+        <div class="hint">只在網頁上，不經過 LINE。對方打開申請頁才看得到。</div>
+        <div class="thread" id="apThread">${applyThread(messages, a.name)}</div>
+        <form class="reply" data-form="aApplyMessage" data-id="${esc(a.id)}">
+          <textarea name="body" rows="3" maxlength="500" required placeholder="回覆 ${esc(a.name)}"></textarea>
+          <div><button class="primary" type="submit">送出</button></div>
+        </form>
+      </section>`;
+  };
+
+  App.forms.aApplyMessage = async (fd, d) => {
+    await A(`/applications/${enc(d.id)}/messages`, { body: fd.get('body') });
+  };
+  App.actions.aApplyAccept = async (d) => {
+    if (!confirm(`確認讓 ${d.name} 加入這一場？`)) return;
+    const r = await A(`/applications/${enc(d.id)}/accept`, {});
+    toast(r.status === 'confirmed' ? `${d.name} 已加入：正取` : `${d.name} 已加入：候補第 ${r.position} 位`);
+  };
+  App.actions.aApplyDecline = async (d) => {
+    const message = prompt(`婉拒 ${d.name} 的申請。要附一段話給對方嗎？（可留空）`);
+    if (message === null) return;
+    await A(`/applications/${enc(d.id)}/decline`, { message });
+    toast('已婉拒');
   };
 
   // ---------- 抽籤紀錄（例如場地抽籤：誰已經抽了、誰抽中） ----------
@@ -284,6 +553,7 @@
 
   App.views['a-draws'] = async () => {
     const { draws } = await A('/draws');
+    const archived = draws.filter((d) => d.archivedAt);
     return `
       <section class="card">
         <details ${draws.length ? '' : 'open'}>
@@ -296,12 +566,23 @@
           </form>
         </details>
       </section>
-      ${draws.map((d) => `
+      ${draws.filter((d) => !d.archivedAt).map((d) => `
         <section class="card">
           <div class="row"><h2>${esc(d.name)}</h2><button class="small" data-act="aDrawOpen" data-id="${esc(d.id)}">打開</button></div>
           ${d.note ? `<div class="note meta">${esc(d.note)}</div>` : ''}
           <div class="meta">${drawMeta(d)}</div>
-        </section>`).join('') || '<div class="card empty">還沒有抽籤紀錄</div>'}`;
+        </section>`).join('') || (archived.length ? '' : '<div class="card empty">還沒有抽籤紀錄</div>')}
+      ${archived.length ? `
+      <section class="card">
+        <details class="fold">
+          <summary>已封存的抽籤（${archived.length}）</summary>
+          <div class="mine">${archived.map((d) => `
+            <div class="item"><span>${esc(d.name)}</span>
+              <span class="check">
+                <button class="small" data-act="aDrawOpen" data-id="${esc(d.id)}">打開</button>
+                <button class="small" data-act="aArchiveDraw" data-id="${esc(d.id)}" data-on="0">取消封存</button></span></div>`).join('')}</div>
+        </details>
+      </section>` : ''}`;
   };
   App.forms.aDrawCreate = async (fd) => {
     const { draw } = await A('/draws', { name: fd.get('name'), note: fd.get('note') });
@@ -324,9 +605,11 @@
     const outside = rows.filter((r) => r.kind === 'outside');
     const notYet = members.filter((r) => !r.drawn && r.kind === 'member');
     return `
-      <div><button data-act="back" data-view="a-draws">← 返回</button></div>
+      <div class="row"><button data-act="back" data-view="a-draws">← 返回</button>
+        <button data-act="aArchiveDraw" data-id="${esc(d.id)}" data-on="${d.archivedAt ? 0 : 1}">${d.archivedAt ? '取消封存' : '封存'}</button></div>
       <section class="card">
         <h2>${esc(d.name)}</h2>
+        ${d.archivedAt ? '<div class="hint">已封存，收在抽籤列表最下面的「已封存的抽籤」；勾選照樣可以改。</div>' : ''}
         ${d.note ? `<div class="note meta">${esc(d.note)}</div>` : ''}
         <div class="meta">${drawMeta(d)}</div>
         ${notYet.length ? `<div class="hint" style="margin-top:6px">還沒抽籤的成員（${notYet.length}）：${notYet.map((r) => esc(r.name)).join('、')}</div>` : ''}
@@ -364,6 +647,12 @@
           <button class="danger" data-act="aDrawDelete" data-id="${esc(d.id)}" data-name="${esc(d.name)}">刪除</button>
         </details>
       </section>`;
+  };
+  App.actions.aArchiveDraw = async (d) => {
+    const on = d.on === '1';
+    await A(`/draws/${enc(d.id)}/archive`, { archived: on });
+    toast(on ? '已封存，在抽籤列表最下面的「已封存的抽籤」找得到' : '已取消封存');
+    if (on) App.go('a-draws');
   };
   App.changes.aDrawMark = (el, d) =>
     A(`/draws/${enc(d.id)}/mark`, { ...(d.uid ? { userId: d.uid } : { entryId: d.eid }), field: d.field, value: el.checked });
@@ -445,6 +734,8 @@
             <div class="big amount ${s.balance < 0 ? 'neg' : ''}">${money(s.balance)}</div></div>
           <div class="meta amount" style="text-align:right">收入 ${money(s.income)}<br>支出 ${money(s.expense)}</div>
         </div>
+        ${canEdit ? `<div class="actions"><button class="small" data-act="aLedgerExport">匯出 Excel</button>
+          <span class="hint">這段期間的摘要、季打費與臨打費名單、收支明細</span></div>` : ''}
       </section>
       <section class="card list">
         <h3 style="margin-top:0">收入</h3>
@@ -465,7 +756,7 @@
             ${field('金額', '<input type="number" name="amount" min="1" inputmode="numeric" required>')}
             ${field('日期', `<input type="date" name="date" value="${today()}" required>`, true)}
             ${field('備註（可留空）', input('note', '', 'maxlength="60" placeholder="例如 10 月場租、比賽級羽球 2 筒"'), true)}
-            <div class="full hint">季打費、臨打費不用在這裡記：在「季打」勾已繳、在點名頁勾已收，就會算進收入。</div>
+            <div class="full hint">季打費、臨打費不用在這裡記：在「季打與時段」的季期裡勾已繳、在點名頁勾已收，就會算進收入。</div>
             <div class="full"><button class="primary" type="submit">記錄</button></div>
           </form>
         </details>
@@ -489,6 +780,19 @@
     const { from, to } = ledgerShown;
     toast((from && date < from) || (to && date > to) ? '已記錄（日期不在目前顯示的期間內）' : '已記錄');
   };
+  /** 匯出 Excel：後端給一個 10 分鐘內有效的下載連結。LINE 內建的瀏覽器下載不了檔案，改用手機的瀏覽器開。 */
+  App.actions.aLedgerExport = async () => {
+    const { from, to } = ledgerShown;
+    const { url } = await A('/ledger/export', from || to ? { from, to } : { all: 1 });
+    const href = new URL(`${CONFIG.API_BASE}${url}`, location.href).href;
+    if (liff.isInClient()) {
+      liff.openWindow({ url: href, external: true });
+      toast('已用手機的瀏覽器開啟下載');
+    } else {
+      location.href = href; // 回應是附件，這一頁不會被換掉
+    }
+    return App.KEEP;
+  };
   App.actions.aLedgerDelete = async (d) => {
     if (!confirm(`刪除「${d.label}」這筆紀錄？`)) return;
     await A(`/ledger/${enc(d.id)}/delete`, {});
@@ -505,37 +809,6 @@
     ${courtField(sc?.court_no ?? '')}
     ${field('場地數', `<input type="number" name="courts" min="1" value="${sc?.courts ?? 2}" required>`)}
     ${field('人數上限', `<input type="number" name="capacity" min="1" value="${sc?.capacity ?? 15}" required>`)}`;
-
-  App.views['a-schedules'] = async () => {
-    const { schedules } = await A('/schedules');
-    const card = (sc) => `
-      <section class="card">
-        <div class="row"><div class="when">每週${WEEKDAYS[sc.weekday]} ${esc(sc.start_time)}–${esc(sc.end_time)}</div>
-          <span class="badge ${sc.active ? 'open' : ''}">${sc.active ? '使用中' : '已停用'}</span></div>
-        <div class="meta">${dots(place(sc.venue || '未填場地', sc.court_no), `${sc.courts} 面場`, `上限 ${sc.capacity} 人`)}</div>
-        ${sc.active ? `<details style="margin-top:10px"><summary>修改</summary>
-          <form class="grid" data-form="aScheduleEdit" data-id="${esc(sc.id)}">
-            ${scheduleForm(sc)}
-            <div class="full hint">已排好、還沒開打的場次會一起更新。某一週的場地不同，到「場次」改那一場的「第幾場地」。要換星期請停用後新增。</div>
-            <div class="full"><button type="submit">儲存</button></div>
-          </form></details>` : ''}
-        <div class="actions">
-          <button class="${sc.active ? 'danger' : ''}" data-act="aScheduleActive" data-id="${esc(sc.id)}" data-active="${sc.active ? '0' : '1'}">${sc.active ? '停用' : '重新啟用'}</button>
-        </div>
-      </section>`;
-    return `
-      <section class="card">
-        <details ${schedules.length ? '' : 'open'}>
-          <summary>＋ 新增每週時段</summary>
-          <form class="grid" data-form="aScheduleCreate">
-            ${scheduleForm(null)}
-            <div class="full hint">建立後會自動排好未來 4 週的場次。</div>
-            <div class="full"><button class="primary" type="submit">建立</button></div>
-          </form>
-        </details>
-      </section>
-      ${schedules.map(card).join('')}`;
-  };
 
   const scheduleBody = (fd) => ({
     startTime: fd.get('startTime'), endTime: fd.get('endTime'), venue: fd.get('venue'), courtNo: fd.get('courtNo'),
@@ -573,7 +846,7 @@
     return `
       <section class="card">
         <h2>成員（${members.length}）</h2>
-        <div class="hint">群組裡的人傳過訊息（文字、圖片、貼圖都算）、新加入群組、或打開報名頁，就會自動加入；還沒出現的人，把報名頁連結貼在群組請他點一下。暱稱會用在名單上。不在 LINE 上的人（例如教練）到「季打」加入。${isOwner() ? '' : '只有擁有者可以設定管理員。'}</div>
+        <div class="hint">群組裡的人傳過訊息（文字、圖片、貼圖都算）、新加入群組、或打開報名頁，就會自動加入；還沒出現的人，把報名頁連結貼在群組請他點一下。暱稱會用在名單上。不在 LINE 上的人（例如教練）到「季打與時段」的季期裡加入。${isOwner() ? '' : '只有擁有者可以設定管理員。'}</div>
         <div class="mine">${members.map(row).join('')}</div>
       </section>
       ${isOwner() ? `<section class="card">
@@ -637,8 +910,7 @@
       <section class="card">
         <form class="grid" data-form="aSettings">
           ${field('球團名稱', input('name', s.name, 'required'), true)}
-          ${field('臨打費', `<input type="number" name="casualFee" min="0" value="${s.casualFee}" required>`, true)}
-          ${field('女生臨打費（留空 = 和上面相同）', `<input type="number" name="casualFeeFemale" min="0" value="${s.casualFeeFemale ?? ''}">`, true)}
+          ${field('臨打費（一行一個價錢，後面可以加說明；第一行是預設）', `<textarea name="casualFees" rows="${Math.max(3, s.casualFees.length + 1)}" required placeholder="例如：&#10;250&#10;200 學生&#10;150 新朋友">${esc(s.casualFees.map((o) => `${o.amount}${o.label ? ` ${o.label}` : ''}`).join('\n'))}</textarea>`, true)}
           ${field('球團規則／備註（顯示在報名頁最上面，可留空）', `<textarea name="rules" rows="6" maxlength="1000" placeholder="例如：&#10;1. 臨打費現場收&#10;2. 程度 4–8 級&#10;3. 請準時到場">${esc(s.rules ?? '')}</textarea>`, true)}
           ${field('開打前幾天開放報名', `<input type="number" name="regOpenDaysBefore" min="0" max="30" value="${s.regOpenDaysBefore}" required>`)}
           ${field('當天幾點開放', `<input type="time" name="regOpenTime" value="${esc(s.regOpenTime)}" required>`)}
@@ -648,7 +920,7 @@
           <input type="hidden" name="hasLedgerVisible" value="1">
           <div class="full hint">勾選時，季打成員的報名頁會多一個「帳本」分頁，內容和「管理 → 記帳」相同；臨打看不到。取消勾選就只有管理員看得到。</div>
           ${notice}
-          <div class="full hint">女生臨打費有填、而且和臨打費不同時，臨打報名會多一個選價錢的步驟；沒選的收上面的臨打費。改了報名規則，還沒開打的場次會重新計算開放與截止時間。</div>
+          <div class="full hint">臨打費設了兩個以上的價錢時，臨打報名（報名頁、幫朋友報名、臨時申請）會多一個選價錢的步驟，群組可以打「+1 $200」或「+1 說明」；點名收費時帶入他選的金額，管理員可以改。群組直接打「+1」的收第一行的價錢。最多 6 個價錢，說明最多 10 個字。改了報名規則，還沒開打的場次會重新計算開放與截止時間。</div>
           <div class="full"><button class="primary" type="submit">儲存</button></div>
         </form>
       </section>
@@ -682,8 +954,7 @@
   App.forms.aSettings = async (fd) => {
     await A('/settings', {
       name: fd.get('name'),
-      casualFee: num(fd, 'casualFee'),
-      casualFeeFemale: num(fd, 'casualFeeFemale'),
+      casualFees: fd.get('casualFees'),
       rules: fd.get('rules'),
       ...(fd.get('hasLedgerVisible') ? { ledgerVisible: !!fd.get('ledgerVisible') } : {}),
       ...(fd.get('hasNotifyOnOpen') ? { notifyOnOpen: !!fd.get('notifyOnOpen') } : {}),

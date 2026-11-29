@@ -64,6 +64,39 @@ await assert.rejects(m.addSeasonMembers(env, club(), se.id, ['NOPE']), isUserErr
 await m.setSeasonFeePaid(env, club(), se.id, 'U1', true);
 const seasons = await m.listSeasons(env, club());
 assert.equal(seasons[0].members.find((x: any) => x.userId === 'U1').feePaid, true);
+// 個人季費：預設是季期的季費；調整後只影響這個人，已繳的也能改；清空或填回季期的季費 = 回到預設（之後改季費會跟著變）
+const feeOf = async (uid: string) => {
+  const x = (await m.listSeasons(env, club()))[0].members.find((y: any) => y.userId === uid);
+  return [x.fee, x.feeAmount];
+};
+assert.deepEqual(await feeOf('U2'), [3000, null]);
+assert.equal(await m.setSeasonFeeAmount(env, club(), se.id, 'U2', '1500'), 1500);
+assert.equal(await m.setSeasonFeeAmount(env, club(), se.id, 'U1', 2500), 2500);
+assert.deepEqual([await feeOf('U1'), await feeOf('U2')], [[2500, 2500], [1500, 1500]]);
+await m.updateSeason(env, club(), se.id, { fee: 3200 });
+assert.deepEqual(await feeOf('U2'), [1500, 1500], '調整過的不跟著季期的季費變');
+assert.equal(await m.setSeasonFeeAmount(env, club(), se.id, 'U2', 3200), 3200);
+assert.deepEqual(await feeOf('U2'), [3200, null], '和季期的季費相同 = 不算調整');
+assert.equal(await m.setSeasonFeeAmount(env, club(), se.id, 'U1', ''), 3200);
+assert.deepEqual(await feeOf('U1'), [3200, null]);
+await m.updateSeason(env, club(), se.id, { fee: 3000 });
+assert.deepEqual(await feeOf('U1'), [3000, null], '沒調整的跟著季期的季費');
+await assert.rejects(m.setSeasonFeeAmount(env, club(), se.id, 'U2', 0), isUserError(/請勾「免季費」/));
+await assert.rejects(m.setSeasonFeeAmount(env, club(), se.id, 'U2', -5), isUserError(/季費需為/));
+await assert.rejects(m.setSeasonFeeAmount(env, club(), se.id, 'U2', 1.5), isUserError(/季費需為/));
+await assert.rejects(m.setSeasonFeeAmount(env, club(), se.id, 'U-nobody', 100), isUserError(/不在這季的季打名單上/));
+await assert.rejects(m.setSeasonFeeAmount(env, club(), 'nope', 'U2', 100), isUserError(/找不到這個季期/));
+// 封存：季期結束（球團時區的今天之後）才能封存；只是收到頁面最下面，名單、已繳照樣能改
+await assert.rejects(m.setSeasonArchived(env, club(), se.id, true), isUserError(/季期結束後才能封存/));
+const afterEnd = Date.parse(`${futureYear + 2}-01-01T00:00:00+08:00`);
+await assert.rejects(m.setSeasonArchived(env, club(), se.id, true, afterEnd - 1), isUserError(/季期結束後才能封存/), '最後一天（台北）還不行');
+await m.setSeasonArchived(env, club(), se.id, true, afterEnd);
+await m.setSeasonArchived(env, club(), se.id, true, afterEnd + 86_400_000);
+assert.equal((await m.listSeasons(env, club()))[0].archived_at, new Date(afterEnd).toISOString(), '重複封存不改時間');
+await m.setSeasonFeePaid(env, club(), se.id, 'U2', true);
+await m.setSeasonFeePaid(env, club(), se.id, 'U2', false);
+await m.setSeasonArchived(env, club(), se.id, false);
+assert.equal((await m.listSeasons(env, club()))[0].archived_at, null);
 
 // 修改時段：上限 3 → 這場正取 4 人（季打 3 + 丙），退回丙
 ch = await m.updateSchedule(env, club(), sc.id, { capacity: 3, startTime: '19:30' });
@@ -86,13 +119,13 @@ await assert.rejects(m.setSessionCourt(env, club(), sid2, 'x'.repeat(21)), isUse
 await assert.rejects(m.setSessionCourt(env, club(), 'nope', '1'), isUserError(/找不到這個場次/));
 
 // 報名規則：開放天數 30 → 未來場次都進入報名中
-await m.updateSettings(env, club(), { regOpenDaysBefore: 30, regOpenTime: '00:00', casualFee: 250, cancelDeadlineMinutesBefore: 60 });
+await m.updateSettings(env, club(), { regOpenDaysBefore: 30, regOpenTime: '00:00', casualFees: '250', cancelDeadlineMinutesBefore: 60 });
 assert.ok(q(`SELECT status FROM sessions WHERE schedule_id=?`, sc.id).every((r: any) => r.status === 'open'));
 assert.equal(club().cancel_deadline_minutes_before, 60);
 // 球團規則／備註：多行文字，前後空白去掉；清空 = 不顯示；沒帶的欄位不動
 await m.updateSettings(env, club(), { rules: '\n1. 臨打費現場收\n2. 程度 4–8 級\n' });
 assert.equal(club().rules, '1. 臨打費現場收\n2. 程度 4–8 級');
-await m.updateSettings(env, club(), { casualFee: 250 });
+await m.updateSettings(env, club(), { casualFees: '250' });
 assert.equal(club().rules, '1. 臨打費現場收\n2. 程度 4–8 級');
 await assert.rejects(m.updateSettings(env, club(), { rules: 'x'.repeat(1001) }), isUserError(/球團規則最多 1000 個字/));
 await m.updateSettings(env, club(), { rules: '  ' });
@@ -121,53 +154,118 @@ assert.equal(after.attended, 1);
 await assert.rejects(m.setAttendance(env, club(), sid, reg(sid, 'U1').id, { feePaid: true }, 'U1'), isUserError(/季費/));
 const att = await m.attendanceList(env, club(), sid);
 assert.equal(att.rows[0].kind, 'season', '季打排前面');
+// 請假的季打不在出席名單裡，另外列出來（點名頁可以代銷假）
+assert.deepEqual(att.leave.map((r: any) => r.id), [before.id]);
+assert.ok(!att.rows.some((r: any) => r.id === before.id));
+// 全部勾選出席：正取的都記成有來（記成缺席的也改），請假的、收費都不動
+await m.setAttendance(env, club(), sid, reg(sid, 'U1').id, { attended: false }, 'U1');
+const attRows = () => q(`SELECT user_id, status, attended, fee_paid, fee_amount FROM registrations WHERE session_id=? AND status<>'cancelled' ORDER BY user_id`, sid).map((r: any) => ({ ...r }));
+const beforeAll = attRows();
+const unchecked = beforeAll.filter((r: any) => r.status === 'confirmed' && r.attended !== 1);
+assert.ok(unchecked.some((r: any) => r.user_id === 'U1') && unchecked.length < beforeAll.filter((r: any) => r.status === 'confirmed').length);
+assert.equal(await m.setAttendanceAll(env, club(), sid, 'U2'), unchecked.length, '只改還沒勾的');
+assert.deepEqual(
+  attRows(),
+  beforeAll.map((r: any) => (r.status === 'confirmed' ? { ...r, attended: 1 } : r)),
+);
+assert.equal(reg(sid, 'U2').status, 'leave');
+assert.equal(await m.setAttendanceAll(env, club(), sid, 'U2'), 0, '都勾過了就不用改');
+// 臨時請假（點名頁標的）：只是紀錄，還是正取、不遞補；不算出席；全部勾選不會蓋掉
+const statuses = () => q(`SELECT user_id, status FROM registrations WHERE session_id=? ORDER BY rowid`, sid).map((r: any) => ({ ...r }));
+const st0 = statuses();
+await m.setAttendance(env, club(), sid, reg(sid, 'U1').id, { leave: true }, 'U2');
+assert.equal(reg(sid, 'U1').attended, m.ATTEND_LEAVE);
+assert.deepEqual(statuses(), st0, '報名狀態不動、沒人遞補');
+const lrow = (await m.attendanceList(env, club(), sid)).rows.find((r: any) => r.userId === 'U1');
+assert.deepEqual([lrow.onLeave, lrow.attended], [true, false]);
+assert.equal(await m.setAttendanceAll(env, club(), sid, 'U2'), 0, '請假的不會被全部勾選改成出席');
+assert.equal(reg(sid, 'U1').attended, m.ATTEND_LEAVE);
+// 臨打（丙，已收）標請假：收費不動，之後再勾已收也維持請假
+assert.equal(reg(sid, 'U3').kind, 'casual');
+await m.setAttendance(env, club(), sid, reg(sid, 'U3').id, { leave: true }, 'U2');
+await m.setAttendance(env, club(), sid, reg(sid, 'U3').id, { feePaid: true }, 'U2');
+assert.deepEqual([reg(sid, 'U3').attended, reg(sid, 'U3').fee_paid, reg(sid, 'U3').fee_amount], [m.ATTEND_LEAVE, 1, 250]);
+await m.setAttendance(env, club(), sid, reg(sid, 'U3').id, { leave: false }, 'U2');
+assert.equal(reg(sid, 'U3').attended, null, '取消請假 → 回到還沒點名');
+await m.setAttendance(env, club(), sid, reg(sid, 'U3').id, { attended: true }, 'U2');
+// 勾出席就不是請假；取消請假不會動到出席
+await m.setAttendance(env, club(), sid, reg(sid, 'U1').id, { attended: true }, 'U2');
+assert.equal(reg(sid, 'U1').attended, 1);
+await m.setAttendance(env, club(), sid, reg(sid, 'U1').id, { leave: false }, 'U2');
+assert.equal(reg(sid, 'U1').attended, 1);
+// 封存：結束後才能封存；只是不列在場次列表（清單照樣回傳 archived_at，頁面收到最下面），點名收費照樣能改
+await assert.rejects(m.setSessionArchived(env, club(), sid, true), isUserError(/場次結束後才能封存/));
+await assert.rejects(m.setSessionArchived(env, club(), 'nope', true), isUserError(/找不到這個場次/));
+const status0 = S().status;
+q(`UPDATE sessions SET status='done' WHERE id=?`, sid);
+const archivedAt = '2026-11-16T00:00:00.000Z';
+await m.setSessionArchived(env, club(), sid, true, Date.parse(archivedAt));
+await m.setSessionArchived(env, club(), sid, true, Date.parse(archivedAt) + 86_400_000);
+assert.equal(S().archived_at, archivedAt, '重複封存不改時間');
+assert.equal((await m.listAdminSessions(env, club())).find((x: any) => x.id === sid).archived_at, archivedAt);
+assert.equal((await m.attendanceList(env, club(), sid)).session.archived_at, archivedAt);
+await m.setAttendance(env, club(), sid, reg(sid, 'U1').id, { attended: false }, 'U2');
+await m.setAttendance(env, club(), sid, reg(sid, 'U1').id, { attended: true }, 'U2');
+assert.equal(reg(sid, 'U1').attended, 1);
+await m.setSessionArchived(env, club(), sid, false);
+assert.equal(S().archived_at, null);
+q(`UPDATE sessions SET status=? WHERE id=?`, status0, sid);
 
-// 臨打費分男女：女生另外設定；報名時選女生的用女生臨打費，沒選或選男生的用一般臨打費
-await m.updateSettings(env, club(), { casualFeeFemale: 200 });
-assert.equal(club().casual_fee_female, 200);
-assert.equal(club().casual_fee, 250, '沒帶的欄位不動');
-await assert.rejects(m.updateSettings(env, club(), { casualFeeFemale: -1 }), isUserError(/女生臨打費/));
-assert.throws(() => m.gender('X'), isUserError(/性別/));
-// 性別只記在這一筆報名上：戊自己（女）、朋友A（前面報的，沒選）、朋友B（女）、朋友C（男）、丁自己（沒選）
-await m.adminRegister(env, club(), extra.id, 'U5', undefined, { gender: 'F', level: 6 });
-await m.adminRegister(env, club(), extra.id, 'U5', '朋友B', { gender: 'F' });
-await m.adminRegister(env, club(), extra.id, 'U5', '朋友C', { gender: 'M', level: 12 });
+// 臨打費設定多個價錢（2026-11-29 起不分男女）：一行一個、後面可以加說明，第一行是預設（也存在 casual_fee）
+await m.updateSettings(env, club(), { casualFees: ' 250 \n200 學生\n＄150元 新朋友\n' });
+assert.equal(club().casual_fee, 250);
+assert.deepEqual(JSON.parse(club().casual_fees), [{ amount: 250, label: null }, { amount: 200, label: '學生' }, { amount: 150, label: '新朋友' }]);
+assert.deepEqual(svc.feeOptions(club()).map((o: any) => o.amount), [250, 200, 150]);
+assert.deepEqual(m.parseFeeOptions([{ amount: 100, label: '' }, { amount: '80', label: '小孩' }]), [{ amount: 100, label: null }, { amount: 80, label: '小孩' }]);
+await assert.rejects(m.updateSettings(env, club(), { casualFees: ' \n ' }), isUserError(/請至少設定一個臨打費/));
+await assert.rejects(m.updateSettings(env, club(), { casualFees: '250\n250 學生' }), isUserError(/臨打費 \$250 重複了/));
+await assert.rejects(m.updateSettings(env, club(), { casualFees: '學生 200' }), isUserError(/看不懂/));
+await assert.rejects(m.updateSettings(env, club(), { casualFees: '1\n2\n3\n4\n5\n6\n7' }), isUserError(/最多設定 6 個價錢/));
+await assert.rejects(m.updateSettings(env, club(), { casualFees: '200 這是一個很長很長的說明喔' }), isUserError(/說明最多 10 個字/));
+assert.equal(club().casual_fee, 250, '設定失敗什麼都不改');
+// 沒設定或資料壞掉：只有 casual_fee 一個價錢
+assert.deepEqual(svc.feeOptions({ ...club(), casual_fees: null }), [{ amount: 250, label: null }]);
+assert.deepEqual(svc.feeOptions({ ...club(), casual_fees: 'oops' }), [{ amount: 250, label: null }]);
+// 報名選的要是設定的價錢；沒選 = null（收預設）
+assert.deepEqual([svc.pickFee(club(), '200'), svc.pickFee(club(), 150), svc.pickFee(club(), ''), svc.pickFee(club(), null)], [200, 150, null, null]);
+assert.throws(() => svc.pickFee(club(), 300), isUserError(/請從球團設定的臨打費裡選一個/));
+// 選的價錢只記在這一筆報名（fee_amount）：戊自己（學生 200）、朋友A（前面報的，沒選）、朋友B（新朋友 150）、朋友C（250）、丁自己（沒選）
+await m.adminRegister(env, club(), extra.id, 'U5', undefined, { feeAmount: 200, level: 6 });
+await m.adminRegister(env, club(), extra.id, 'U5', '朋友B', { feeAmount: 150 });
+await m.adminRegister(env, club(), extra.id, 'U5', '朋友C', { feeAmount: 250, level: 12 });
 await m.adminRegister(env, club(), extra.id, 'U4');
 const xreg = (uid: string, guest: string | null) =>
   q(`SELECT * FROM registrations WHERE session_id=? AND user_id=? AND guest_name IS ?`, extra.id, uid, guest)[0];
-assert.equal(xreg('U5', null).gender, 'F');
-assert.equal(xreg('U5', '朋友B').gender, 'F');
-assert.equal(xreg('U5', '朋友A').gender, null);
-assert.equal(xreg('U4', null).gender, null);
+assert.deepEqual([xreg('U5', null).fee_amount, xreg('U5', '朋友B').fee_amount, xreg('U5', '朋友A').fee_amount, xreg('U4', null).fee_amount], [200, 150, null, null]);
 const xatt = await m.attendanceList(env, club(), extra.id);
 const xrow = (name: RegExp) => xatt.rows.find((r: any) => name.test(r.name));
-assert.equal(xrow(/^戊$/).defaultFee, 200);
-assert.equal(xrow(/朋友A/).defaultFee, 250, '朋友沒選就收一般臨打費，不沿用報名人選的');
-assert.equal(xrow(/朋友B/).defaultFee, 200);
-assert.equal(xrow(/朋友C/).defaultFee, 250);
-assert.equal(xrow(/^丁$/).defaultFee, 250);
+// 點名收費：金額欄帶出報名時選的；沒選的預設是第一個價錢
+assert.deepEqual([xrow(/^戊$/).feeAmount, xrow(/朋友B/).feeAmount, xrow(/朋友A/).feeAmount], [200, 150, null]);
+assert.ok(xatt.rows.filter((r: any) => r.kind === 'casual').every((r: any) => r.defaultFee === 250));
 // 程度：報名時可填 1–18 級，不填也可以；點名名單帶得出來
 assert.deepEqual([xrow(/^戊$/).level, xrow(/朋友B/).level, xrow(/朋友C/).level, xrow(/^丁$/).level], [6, null, 12, null]);
 assert.deepEqual([m.level(''), m.level(null), m.level('18'), m.level(1)], [null, null, 18, 1]);
 for (const bad of [0, 19, 6.5, 'abc']) assert.throws(() => m.level(bad), isUserError(/程度需為 1–18 的整數/));
 // 每次報名各自選：戊報另一場時沒選，不沿用上一場的
 await svc.register(env, club(), S(), 'U5');
-assert.equal(reg(sid, 'U5').gender, null);
-// 成員資料、點名名單都不帶性別
+assert.equal(reg(sid, 'U5').fee_amount, null);
+// 成員資料、點名名單都沒有性別了
 assert.ok(!('gender' in (await m.listMembers(env, club()))[0]));
 assert.ok(!('gender' in xrow(/^戊$/)));
-// 勾已收：金額沒填就帶入對應的臨打費；已經填的金額不動
-for (const [uid, guest, want] of [['U5', null, 200], ['U5', '朋友A', 250], ['U5', '朋友B', 200], ['U5', '朋友C', 250]] as const) {
+assert.ok(!q(`PRAGMA table_info(registrations)`).some((c: any) => c.name === 'gender'));
+// 勾已收：報名時選的金額照用；沒選的帶入預設的臨打費；已經填的金額不動
+for (const [uid, guest, want] of [['U5', null, 200], ['U5', '朋友A', 250], ['U5', '朋友B', 150], ['U5', '朋友C', 250]] as const) {
   await m.setAttendance(env, club(), extra.id, xreg(uid, guest).id, { feePaid: true }, 'U1');
   assert.equal(xreg(uid, guest).fee_amount, want, `${guest ?? '戊'} 的臨打費`);
 }
 await m.setAttendance(env, club(), extra.id, xreg('U4', null).id, { feeAmount: 123 }, 'U1');
 await m.setAttendance(env, club(), extra.id, xreg('U4', null).id, { feePaid: true }, 'U1');
-assert.equal(xreg('U4', null).fee_amount, 123);
-// 女生臨打費清空 → 回到同一個價錢
-await m.updateSettings(env, club(), { casualFeeFemale: '' });
-assert.equal(club().casual_fee_female, null);
-assert.equal((await m.attendanceList(env, club(), extra.id)).rows.find((r: any) => /朋友B/.test(r.name)).defaultFee, 250);
+assert.equal(xreg('U4', null).fee_amount, 123, '點名時可以改成任何金額');
+// 改設定：已經報名的照他當時選的；預設改了，沒選的跟著新的預設
+await m.updateSettings(env, club(), { casualFees: '260\n200 學生' });
+assert.deepEqual([club().casual_fee, xreg('U5', '朋友B').fee_amount], [260, 150]);
+assert.equal((await m.attendanceList(env, club(), extra.id)).rows.find((r: any) => r.kind === 'casual').defaultFee, 260);
+await m.updateSettings(env, club(), { casualFees: '250' });
 
 // 停用時段：有臨打報名的場次保留，其餘刪除
 const res = await m.setScheduleActive(env, club(), sc.id, false);
@@ -180,7 +278,106 @@ await m.setRole(env, club(), 'owner', 'U2', 'admin');
 await m.transferOwner(env, club(), 'U1', 'owner', 'U2');
 assert.deepEqual(q(`SELECT user_id, role FROM club_members WHERE user_id IN ('U1','U2') ORDER BY user_id`).map((r: any) => r.role), ['admin', 'owner']);
 
+// ---------- 季期綁時段 ----------
+{
+  // 兩個時段（週一、週二）：季期只佔自己時段的場次；不同時段的季期日期可以重疊，同一個時段的不行
+  const t1 = await m.createSchedule(env, club(), { weekday: 1, startTime: '20:00', endTime: '22:00', venue: 'A館', courts: 1, capacity: 8 });
+  const t2 = await m.createSchedule(env, club(), { weekday: 2, startTime: '20:00', endTime: '22:00', venue: 'B館', courts: 1, capacity: 8 });
+  const range = { startDate: `${futureYear + 2}-01-01`, endDate: `${futureYear + 2}-03-31` };
+  await assert.rejects(m.createSeason(env, club(), { name: '沒選時段', ...range, fee: 1 }), isUserError(/請選擇這一季是哪個時段的/));
+  await assert.rejects(m.createSeason(env, club(), { name: 'x', ...range, fee: 1, scheduleId: 'nope' }), isUserError(/找不到這個時段/));
+  await assert.rejects(m.createSeason(env, club(), { name: 'x', ...range, fee: 1, scheduleId: sc.id }), isUserError(/已停用/));
+  const a = await m.createSeason(env, club(), { name: '週一季', ...range, fee: 1000, scheduleId: t1.id });
+  const b = await m.createSeason(env, club(), { name: '週二季', ...range, fee: 1500, scheduleId: t2.id });
+  assert.deepEqual([a.schedule_id, b.schedule_id], [t1.id, t2.id]);
+  await assert.rejects(
+    m.createSeason(env, club(), { name: '週一又一季', startDate: `${futureYear + 2}-03-01`, endDate: `${futureYear + 2}-06-30`, fee: 1, scheduleId: t1.id }),
+    isUserError(/和同一個時段的「週一季」重疊/),
+  );
+  // 還沒有排好的場次（季期在兩年後）：可以改時段；改到已經有同期季期的時段就不行
+  await assert.rejects(m.updateSeason(env, club(), a.id, { scheduleId: t2.id }), isUserError(/和同一個時段的「週二季」重疊/));
+  const t3 = await m.createSchedule(env, club(), { weekday: 4, startTime: '20:00', endTime: '22:00', venue: 'C館', courts: 1, capacity: 8 });
+  await m.updateSeason(env, club(), a.id, { scheduleId: t3.id, name: '週四季' });
+  assert.deepEqual({ ...q(`SELECT name, schedule_id FROM seasons WHERE id=?`, a.id)[0] }, { name: '週四季', schedule_id: t3.id });
+  const sv = (await m.listSeasons(env, club())).find((x: any) => x.id === a.id);
+  assert.equal(sv.session_count, 0);
+  // 今年的季期綁在週一（和週三的「本季」日期重疊也可以，不同時段）：週一的場次掛這一季、季打佔位，週二的不掛
+  const monSeason = await m.createSeason(env, club(), { name: '今年週一', startDate: `${futureYear}-01-01`, endDate: `${futureYear + 1}-12-31`, fee: 500, scheduleId: t1.id });
+  await m.addSeasonMembers(env, club(), monSeason.id, ['U5']);
+  const mon = q(`SELECT id, season_id FROM sessions WHERE schedule_id=? ORDER BY start_at`, t1.id);
+  const tue = q(`SELECT id, season_id FROM sessions WHERE schedule_id=? ORDER BY start_at`, t2.id);
+  assert.ok(mon.length && tue.length);
+  assert.ok(mon.every((x: any) => x.season_id === monSeason.id), '這個時段的場次掛這一季');
+  assert.ok(tue.every((x: any) => x.season_id === null), '別的時段的場次不掛');
+  assert.equal(reg(mon[0].id, 'U5', 'season').status, 'confirmed', '季打佔自己時段的場次');
+  assert.equal(reg(tue[0].id, 'U5'), undefined, '不佔別的時段');
+  // 有排好的場次之後不能改時段
+  assert.equal((await m.listSeasons(env, club())).find((x: any) => x.id === monSeason.id).session_count, mon.length);
+  await assert.rejects(m.updateSeason(env, club(), monSeason.id, { scheduleId: t2.id }), isUserError(/已經有排好的場次/));
+  await m.updateSeason(env, club(), monSeason.id, { scheduleId: t1.id, fee: 600 });
+  assert.equal(q(`SELECT fee FROM seasons WHERE id=?`, monSeason.id)[0].fee, 600, '時段沒變就照樣能改其他的');
+  // 收掉這段測試建的東西，後面的測試照舊
+  for (const t of [t1, t2, t3]) await m.setScheduleActive(env, club(), t.id, false);
+  for (const x of [a, b, monSeason]) {
+    q(`DELETE FROM registrations WHERE session_id IN (SELECT id FROM sessions WHERE season_id = ?)`, x.id);
+    q(`UPDATE sessions SET season_id = NULL WHERE season_id = ?`, x.id);
+    q(`DELETE FROM season_members WHERE season_id = ?`, x.id);
+    q(`DELETE FROM seasons WHERE id = ?`, x.id);
+  }
+}
+
+// ---------- 一鍵新增下一季 ----------
+{
+  // 名稱與日期：整季（整月）接同樣月數；不是整月接同樣天數；名稱認得出季別就往下數
+  const d = (name: string, start: string, end: string) => ({ ...m.nextSeasonDraft({ name, start_date: start, end_date: end }) });
+  assert.deepEqual(d('2026第四季', '2026-10-01', '2026-12-31'), { name: '2027第一季', startDate: '2027-01-01', endDate: '2027-03-31' });
+  assert.deepEqual(d('2027第一季', '2027-01-01', '2027-03-31'), { name: '2027第二季', startDate: '2027-04-01', endDate: '2027-06-30' });
+  assert.deepEqual(d('115年第二季', '2026-04-01', '2026-06-30'), { name: '115年第三季', startDate: '2026-07-01', endDate: '2026-09-30' });
+  assert.deepEqual(d('週日 2026 Q4', '2026-10-01', '2026-12-31'), { name: '週日 2027 Q1', startDate: '2027-01-01', endDate: '2027-03-31' });
+  assert.deepEqual(d('秋季', '2026-10-25', '2026-12-31'), { name: '秋季（下一季）', startDate: '2027-01-01', endDate: '2027-03-09' }, '季中開始：接同樣天數');
+  assert.deepEqual(d('上半年', '2027-01-01', '2027-06-30'), { name: '上半年（下一季）', startDate: '2027-07-01', endDate: '2027-12-31' });
+  assert.deepEqual(d('冬季', '2027-12-01', '2028-02-29'), { name: '冬季（下一季）', startDate: '2028-03-01', endDate: '2028-05-31' }, '閏年二月月底也算整月');
+
+  // 照這季複製：同一個時段、季費、季打名單與免季費；不複製已繳、個人調整的季費；已經不在球團的人略過
+  const t4 = await m.createSchedule(env, club(), { weekday: 6, startTime: '09:00', endTime: '11:00', venue: 'D館', courts: 1, capacity: 8 });
+  q(`INSERT INTO users VALUES ('U9','暫時',NULL,?)`, now);
+  q(`INSERT INTO club_members (club_id, user_id, role, joined_at) VALUES ('c1','U9','member',?)`, now);
+  const Y = futureYear + 3;
+  const src = await m.createSeason(env, club(), { name: `${Y}第四季`, startDate: `${Y}-10-01`, endDate: `${Y}-12-31`, fee: 2000, scheduleId: t4.id });
+  await m.addSeasonMembers(env, club(), src.id, ['U1', 'U2', 'U9']);
+  await m.setSeasonFeePaid(env, club(), src.id, 'U1', true);
+  await m.setSeasonFeeAmount(env, club(), src.id, 'U1', 1500);
+  await m.setSeasonFeeExempt(env, club(), src.id, 'U2', true);
+  q(`DELETE FROM club_members WHERE user_id = 'U9'`);
+  assert.deepEqual({ ...(await m.listSeasons(env, club())).find((x: any) => x.id === src.id).next }, { name: `${Y + 1}第一季`, startDate: `${Y + 1}-01-01`, endDate: `${Y + 1}-03-31` });
+  const r = await m.createNextSeason(env, club(), src.id);
+  assert.deepEqual([r.season.name, r.season.start_date, r.season.end_date, r.season.fee, r.season.schedule_id, r.members, r.skipped],
+    [`${Y + 1}第一季`, `${Y + 1}-01-01`, `${Y + 1}-03-31`, 2000, t4.id, 2, 1]);
+  assert.deepEqual(q(`SELECT user_id, fee_paid, fee_exempt, fee_amount FROM season_members WHERE season_id=? ORDER BY user_id`, r.season.id).map((x: any) => ({ ...x })), [
+    { user_id: 'U1', fee_paid: 0, fee_exempt: 0, fee_amount: null },
+    { user_id: 'U2', fee_paid: 0, fee_exempt: 1, fee_amount: null },
+  ]);
+  // 從舊的那季再按一次：日期和已經建好的下一季重疊
+  await assert.rejects(m.createNextSeason(env, club(), src.id), isUserError(/和同一個時段的「.+第一季」重疊/));
+  // 從新的那季再往下接
+  const r2 = await m.createNextSeason(env, club(), r.season.id);
+  assert.deepEqual([r2.season.name, r2.season.start_date, r2.season.end_date], [`${Y + 1}第二季`, `${Y + 1}-04-01`, `${Y + 1}-06-30`]);
+  // 沒綁時段的舊季期不能一鍵新增（要在時段底下新增）
+  q(`UPDATE seasons SET schedule_id = NULL WHERE id = ?`, r2.season.id);
+  await assert.rejects(m.createNextSeason(env, club(), r2.season.id), isUserError(/沒有指定時段/));
+  // 時段停用了也不能
+  await m.setScheduleActive(env, club(), t4.id, false);
+  await assert.rejects(m.createNextSeason(env, club(), r.season.id), isUserError(/已停用/));
+  // 收掉這段測試建的東西
+  for (const x of [src, r.season, r2.season]) {
+    q(`DELETE FROM season_members WHERE season_id = ?`, x.id);
+    q(`DELETE FROM seasons WHERE id = ?`, x.id);
+  }
+}
+
 // ---------- 不在 LINE 上的季打成員（例如教練） ----------
+// 所有時段共用的季期（2026-11-16 之前、有多個時段的球團留下的舊資料，schedule_id 是 NULL）：新時段的場次也佔位
+q(`UPDATE seasons SET schedule_id = NULL WHERE id = ?`, se.id);
 // 新時段：上限 4，季打 3 人（甲、乙、丁）＋臨打丙 = 滿
 const sc2 = await m.createSchedule(env, club(), { weekday: 5, startTime: '19:00', endTime: '21:00', venue: '體育館', courts: 1, capacity: 4 });
 const s2 = () => q(`SELECT * FROM sessions WHERE schedule_id=? ORDER BY start_at`, sc2.id)[0];
@@ -255,6 +452,18 @@ assert.match((await notify.promotedMessage(env, club(), s2(), { id: 'x', user_id
 // 有空位時代銷假 → 直接正取
 await m.adminCancelRegistration(env, club(), sid3, coachReg.id);
 assert.deepEqual(await m.adminUnleave(env, club(), sid3, coachReg.id), { status: 'confirmed', position: 0 });
+// 開打後、結束前：成員自己不能銷假，管理員可以（點名時按錯請假要能改回來）；結束後都不行
+const orig3 = s2();
+q(`UPDATE sessions SET start_at=?, status='closed' WHERE id=?`, new Date(Date.now() - 60e3).toISOString(), sid3);
+await m.adminCancelRegistration(env, club(), sid3, coachReg.id);
+await assert.rejects(svc.unleave(env, s2(), coach.userId), isUserError(/已經開始/));
+assert.deepEqual(await m.adminUnleave(env, club(), sid3, coachReg.id), { status: 'confirmed', position: 0 });
+await m.adminCancelRegistration(env, club(), sid3, coachReg.id);
+q(`UPDATE sessions SET status='done' WHERE id=?`, sid3);
+await assert.rejects(m.adminUnleave(env, club(), sid3, coachReg.id), isUserError(/已取消或結束/));
+q(`UPDATE sessions SET start_at=?, status=? WHERE id=?`, orig3.start_at, orig3.status, sid3);
+await m.adminUnleave(env, club(), sid3, coachReg.id);
+assert.equal(reg(sid3, coach.userId).status, 'confirmed');
 
 // 移除：只能移除非 LINE 的人；還在沒結束的季期裡要先移出季打
 await assert.rejects(m.removeExternalMember(env, club(), 'U3'), isUserError(/只能移除不在 LINE 上的人/));
@@ -310,7 +519,7 @@ await assert.rejects(m.deleteClub(env, club(), 'owner', undefined), isUserError(
 assert.deepEqual(rowsOf('c1'), before1, '沒通過確認就什麼都不刪');
 
 const removed = await m.deleteClub(env, club(), 'owner', ' 測試 ');
-assert.deepEqual({ ...removed }, { members: before1.club_members, schedules: before1.schedules, seasons: before1.seasons, sessions: before1.sessions, registrations: before1.registrations, ledgerEntries: before1.ledger_entries, draws: before1.draws });
+assert.deepEqual({ ...removed }, { members: before1.club_members, schedules: before1.schedules, seasons: before1.seasons, sessions: before1.sessions, registrations: before1.registrations, ledgerEntries: before1.ledger_entries, draws: before1.draws, applications: 0 });
 assert.equal(q(`SELECT COUNT(*) n FROM clubs WHERE id='c1'`)[0].n, 0);
 assert.ok(Object.values(rowsOf('c1')).every((n: any) => n === 0), 'c1 的資料全部刪掉');
 assert.deepEqual(rowsOf('c2'), before2, '別的球團原封不動');

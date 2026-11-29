@@ -1,6 +1,6 @@
 // 報名、取消、請假、銷假、遞補的核心規則。群組指令和 LIFF API 共用這裡。
 
-import type { Club, Env, Gender, RegKind, RegStatus, Registration, Session } from './types';
+import type { Club, Env, FeeOption, RegKind, RegStatus, Registration, Session } from './types';
 import { UserError } from './types';
 import { formatLocal, iso, nowIso } from './time';
 
@@ -16,9 +16,35 @@ export interface QueueResult {
   position: number;
 }
 
-/** 臨打費：報名時選女生、球團又有另外設定女生臨打費時用女生的；其他都用 casual_fee。 */
-export function casualFeeFor(club: Club, gender: Gender | null): number {
-  return gender === 'F' && club.casual_fee_female != null ? club.casual_fee_female : club.casual_fee;
+/**
+ * 臨打費的選項（使用者 2026-11-29 要求「不用分男女，分價錢就好，可先設定多個價錢」）：第一個是預設（= casual_fee），
+ * 報名時沒選的都收這個。資料壞掉或沒設定時就只有 casual_fee。
+ */
+export function feeOptions(club: Club): FeeOption[] {
+  try {
+    const list = JSON.parse(club.casual_fees ?? 'null') as unknown;
+    if (Array.isArray(list)) {
+      const ok = list
+        .filter((o): o is { amount: number; label?: unknown } => !!o && Number.isInteger((o as { amount?: unknown }).amount))
+        .map((o) => ({ amount: o.amount, label: typeof o.label === 'string' && o.label ? o.label : null }));
+      if (ok.length) return ok;
+    }
+  } catch {
+    // 用預設
+  }
+  return [{ amount: club.casual_fee, label: null }];
+}
+
+/**
+ * 報名時選的臨打費：沒選（null、空白）= null，收預設的臨打費；選了就要是球團設定的其中一個價錢。
+ * 選的金額直接記在報名的 fee_amount，點名收費帶入、記帳估未收都用它。
+ */
+export function pickFee(club: Club, v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = typeof v === 'string' ? Number(v.replace(/^\$/, '')) : v;
+  const opt = feeOptions(club).find((o) => o.amount === n);
+  if (!opt) throw new UserError('請從球團設定的臨打費裡選一個');
+  return opt.amount;
 }
 
 /** 有空位時，把候補第一位改為正取。名額判斷與寫入在同一句 SQL，不會超賣。 */
@@ -89,7 +115,7 @@ export async function register(
   s: Session,
   userId: string,
   guestName?: string,
-  opts: { byAdmin?: boolean; gender?: Gender | null; level?: number | null } = {},
+  opts: { byAdmin?: boolean; feeAmount?: number | null; level?: number | null } = {},
 ): Promise<QueueResult> {
   // 管理員代報名不受開放與截止時間限制，只要還沒開打
   if (opts.byAdmin) assertNotStarted(s);
@@ -110,14 +136,14 @@ export async function register(
   const now = nowIso();
   try {
     await env.DB.prepare(
-      `INSERT INTO registrations (id, session_id, user_id, guest_name, gender, level, kind, status, queued_at, updated_at)
+      `INSERT INTO registrations (id, session_id, user_id, guest_name, fee_amount, level, kind, status, queued_at, updated_at)
        SELECT ?1, ?2, ?3, ?4, ?6, ?7, 'casual',
          CASE WHEN (SELECT COUNT(*) FROM registrations WHERE session_id = ?2 AND status = 'confirmed')
                  < (SELECT capacity FROM sessions WHERE id = ?2)
               THEN 'confirmed' ELSE 'waitlist' END,
          ?5, ?5`,
     )
-      .bind(id, s.id, userId, guestName ?? null, now, opts.gender ?? null, opts.level ?? null)
+      .bind(id, s.id, userId, guestName ?? null, now, opts.feeAmount ?? null, opts.level ?? null)
       .run();
   } catch (e) {
     if (String(e).includes('UNIQUE')) throw new UserError(guestName ? `${guestName} 已經報名了` : '你已經報名了');
@@ -165,8 +191,10 @@ export async function leave(env: Env, s: Session, userId: string): Promise<Promo
 }
 
 /** 季打銷假：有空位恢復正取；名額已被遞補時排入候補第一位，不擠掉已遞補的人。 */
-export async function unleave(env: Env, s: Session, userId: string): Promise<QueueResult> {
-  assertNotStarted(s);
+export async function unleave(env: Env, s: Session, userId: string, byAdmin = false): Promise<QueueResult> {
+  // 管理員代銷假不受開打限制，到場次結束前都可以
+  if (!byAdmin) assertNotStarted(s);
+  else if (s.status === 'cancelled' || s.status === 'done') throw new UserError('這場已取消或結束');
   const reg = await findOwn(env.DB, s.id, userId);
   if (!reg || reg.kind !== 'season' || reg.status !== 'leave') throw new UserError('你這場沒有請假');
   const first = await env.DB.prepare(

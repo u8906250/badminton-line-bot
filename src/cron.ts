@@ -71,7 +71,7 @@ export function clubsForRun(db: D1Database, now: number): D1PreparedStatement {
 }
 
 /**
- * 依每週時段補齊未來 4 週的場次；有進行中季期時，把季打成員寫入正取。
+ * 依每週時段補齊未來 4 週的場次；這個時段有進行中的季期時，把季打成員寫入正取。
  * onlyClubId：只處理這個球團（管理員改了時段或季期，要立刻生效）；沒帶就是排程，處理這一輪輪到的球團。
  */
 export async function generateSessions(env: Env, now: number, onlyClubId?: string): Promise<void> {
@@ -98,10 +98,11 @@ export async function generateSessions(env: Env, now: number, onlyClubId?: strin
     for (let i = 0; i <= DAYS_AHEAD; i++) {
       const date = addDays(today, i);
       const weekday = weekdayOfDate(date);
-      const season = seasons.find((se) => se.start_date <= date && date <= se.end_date);
 
       for (const sc of schedules) {
         if (sc.weekday !== weekday) continue;
+        // 季期綁在時段上：只找這個時段的（或所有時段共用的舊季期）；同一個時段的季期日期不會重疊
+        const season = seasons.find((se) => (se.schedule_id === null || se.schedule_id === sc.id) && se.start_date <= date && date <= se.end_date);
         const sid = `${sc.id}_${date}`;
         const have = existing.get(sid);
 

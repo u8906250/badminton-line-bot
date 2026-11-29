@@ -1,6 +1,6 @@
 // LINE webhook 事件與群組指令。
 
-import type { Club, Env, Gender, Session } from './types';
+import type { Club, Env, FeeOption, Session } from './types';
 import { UserError, isAdmin } from './types';
 import { type LineMessage, getGroupMemberProfile, reply, text } from './line';
 import { audit, ensureMember, getClubByGroup, getRole, getUser, upcomingSessions, upsertUser } from './db';
@@ -11,14 +11,17 @@ import { localWeekday, nowIso, zhWeekday } from './time';
 
 export type Command =
   | { type: 'bind'; arg?: string }
-  | { type: 'join'; weekday?: number; guest?: string; gender?: Gender; level?: number }
+  | { type: 'join'; weekday?: number; guest?: string; fee?: number; feeWord?: string; level?: number }
   | { type: 'cancel'; weekday?: number; guest?: string }
   | { type: 'leave' | 'unleave' | 'roster'; weekday?: number }
   | { type: 'menu' }
   | { type: 'cancelSession'; arg?: string };
 
 const DAY = /^(?:週|周|星期)([一二三四五六日天])$/;
-const GENDER: Record<string, Gender | undefined> = { 男: 'M', 男生: 'M', 女: 'F', 女生: 'F' };
+// 臨打費：「$200」「NT$200」「200元」是選價錢；說明（「學生」）在知道球團的價錢之後才比對（joinFee）。
+// 以前的「男／女」寫法（2026-11-29 之前臨打費分男女）也先收下來，球團沒有同名的說明就回覆新的寫法，不會被當成朋友的名字
+const FEE = /^(?:(?:NT)?\$(\d+)|(\d+)元)$/i;
+const OLD_GENDER = new Set(['男', '男生', '女', '女生']);
 // 程度：「6級」「L6」「Lv6」「level 6」這類寫法；範圍在報名時才檢查，寫錯會回覆提示
 const LEVEL = /^(?:(?:level|lv|l)\.?(\d{1,2})級?|(\d{1,2})級)$/i;
 
@@ -34,13 +37,16 @@ export function parseCommand(raw: string): Command | null {
     if (m && weekday === undefined) weekday = '日一二三四五六'.indexOf(m[1] === '天' ? '日' : m[1]);
     else args.push(r);
   }
-  // 最後面的詞是男／女或程度時，當成報名欄位而不是名字：「+1 女 6級」是自己，「+1 小美 女 6級」是朋友
-  let gender: Gender | undefined;
+  // 最後面的詞是臨打費或程度時，當成報名欄位而不是名字：「+1 $200 6級」是自己，「+1 小美 $200 6級」是朋友
+  let fee: number | undefined;
+  let feeWord: string | undefined;
   let level: number | undefined;
   while (args.length) {
     const last = args[args.length - 1];
     const lv = last.match(LEVEL);
-    if (gender === undefined && GENDER[last]) gender = GENDER[last];
+    const f = last.match(FEE);
+    if (fee === undefined && feeWord === undefined && f) fee = Number(f[1] ?? f[2]);
+    else if (fee === undefined && feeWord === undefined && OLD_GENDER.has(last)) feeWord = last;
     else if (level === undefined && lv) level = Number(lv[1] ?? lv[2]);
     else break;
     args.pop();
@@ -48,7 +54,7 @@ export function parseCommand(raw: string): Command | null {
   const arg = args.join(' ').slice(0, 20) || undefined;
   switch (head) {
     case '+1':
-      return { type: 'join', weekday, guest: arg, gender, level };
+      return { type: 'join', weekday, guest: arg, fee, feeWord, level };
     case '-1':
     case '取消':
       return { type: 'cancel', weekday, guest: arg };
@@ -93,6 +99,36 @@ async function targetSession(env: Env, club: Club, weekday?: number): Promise<Se
   return s;
 }
 
+/** 群組裡怎麼選臨打費（回覆寫錯的人用）。 */
+function feeHint(opts: FeeOption[]): string {
+  const others = opts.slice(1).map((o) => `「+1 $${o.amount}」${o.label ? `或「+1 ${o.label}」` : ''}`);
+  return `直接打「+1」收 $${opts[0].amount}${others.length ? `；要選其他價錢打${others.join('、')}` : ''}`;
+}
+
+/**
+ * 群組報名選的臨打費：「$200」「200元」要是球團設定的價錢；最後一個詞和某個價錢的說明一樣（「+1 學生」「+1 小美 學生」）
+ * 或剛好是某個價錢的金額（有多個價錢時，「+1 200」）也算選了那個價錢，不當成名字。回傳選的金額（沒選 = null）與剩下的朋友名字。
+ */
+function joinFee(club: Club, cmd: { guest?: string; fee?: number; feeWord?: string }): { feeAmount: number | null; guest?: string } {
+  const opts = svc.feeOptions(club);
+  const byLabel = (w: string) => opts.find((o) => o.label === w);
+  if (cmd.fee !== undefined) {
+    if (!opts.some((o) => o.amount === cmd.fee)) throw new UserError(`沒有 $${cmd.fee} 這個臨打費。${feeHint(opts)}`);
+    return { feeAmount: cmd.fee, guest: cmd.guest };
+  }
+  if (cmd.feeWord !== undefined) {
+    const o = byLabel(cmd.feeWord);
+    if (!o) throw new UserError(`臨打費不分男女了。${feeHint(opts)}`);
+    return { feeAmount: o.amount, guest: cmd.guest };
+  }
+  const words = cmd.guest?.split(' ') ?? [];
+  const last = words[words.length - 1];
+  const o = last === undefined ? undefined : byLabel(last) ?? (opts.length > 1 && /^\d+$/.test(last) ? opts.find((x) => String(x.amount) === last) : undefined);
+  if (!o) return { feeAmount: null, guest: cmd.guest };
+  words.pop();
+  return { feeAmount: o.amount, guest: words.join(' ') || undefined };
+}
+
 function queueText(r: svc.QueueResult): string {
   return r.status === 'confirmed' ? '正取' : `候補第 ${r.position} 位`;
 }
@@ -134,9 +170,11 @@ async function runCommand(
 
     case 'join': {
       const s = await targetSession(env, club, cmd.weekday);
-      const r = await svc.register(env, club, s, userId, cmd.guest, { gender: cmd.gender, level: checkLevel(cmd.level) });
-      const who = cmd.guest ? `${cmd.guest}（${name} 的朋友）` : name;
-      return [text(`${who} 報名成功：${queueText(r)}\n${sessionLabel(club, s)}`)];
+      const { feeAmount, guest } = joinFee(club, cmd);
+      const r = await svc.register(env, club, s, userId, guest, { feeAmount, level: checkLevel(cmd.level) });
+      const who = guest ? `${guest}（${name} 的朋友）` : name;
+      const fee = feeAmount !== null && svc.feeOptions(club).length > 1 ? `（臨打費 $${feeAmount}）` : '';
+      return [text(`${who} 報名成功：${queueText(r)}${fee}\n${sessionLabel(club, s)}`)];
     }
 
     case 'cancel': {

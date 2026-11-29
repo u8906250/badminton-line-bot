@@ -25,7 +25,7 @@ const states = async (id: string) => (await view(id)).rows.map((r: any) => `${r.
 await assert.rejects(D.createDraw(env, club(), { name: '  ' }, 'U1', NOW), userError(/請填寫名稱/));
 await assert.rejects(D.createDraw(env, club(), { name: '字'.repeat(31) }, 'U1', NOW), userError(/名稱最多 30 個字/));
 const a = await D.createDraw(env, club(), { name: ' 11 月場地抽籤 ', note: '某某國小 週三' }, 'U1', NOW);
-assert.deepEqual({ ...a, id: '' }, { id: '', name: '11 月場地抽籤', note: '某某國小 週三', createdAt: t, drawn: 0, won: 0 });
+assert.deepEqual({ ...a, id: '' }, { id: '', name: '11 月場地抽籤', note: '某某國小 週三', createdAt: t, archivedAt: null, drawn: 0, won: 0 });
 const b = await D.createDraw(env, club(), { name: '12 月場地抽籤' }, 'U1', NOW + 1000);
 const other = await D.createDraw(env, club('c2'), { name: '別團的抽籤' }, 'U9', NOW);
 
@@ -73,6 +73,17 @@ assert.deepEqual(await D.markDraw(env, club(), a.id, { entryId: xm.entryId, fiel
 v = await view(a.id);
 assert.deepEqual([v.draw.drawn, v.draw.won], [4, 1]);
 assert.deepEqual(plain(await D.listDraws(env, club())).map((d: any) => [d.name, d.drawn, d.won]), [['12 月場地抽籤', 0, 0], ['11 月場地抽籤', 4, 1]], '新的在前');
+// 封存：列表照樣回傳（頁面收到最下面），裡面照樣能看能改；重複封存不改時間；別團的動不了
+const archivedAt = new Date(NOW + 60_000).toISOString();
+await D.setDrawArchived(env, club(), a.id, true, NOW + 60_000);
+await D.setDrawArchived(env, club(), a.id, true, NOW + 120_000);
+assert.deepEqual(plain(await D.listDraws(env, club())).map((d: any) => [d.name, d.archivedAt]), [['12 月場地抽籤', null], ['11 月場地抽籤', archivedAt]]);
+assert.equal((await view(a.id)).draw.archivedAt, archivedAt);
+assert.deepEqual(await D.markDraw(env, club(), a.id, { userId: 'U1', field: 'won', value: true }, NOW), { drawn: true, won: true });
+assert.deepEqual(await D.markDraw(env, club(), a.id, { userId: 'U1', field: 'won', value: false }, NOW), { drawn: true, won: false });
+await assert.rejects(D.setDrawArchived(env, club(), other.id, true, NOW), userError(/找不到這次抽籤/));
+await D.setDrawArchived(env, club(), a.id, false, NOW);
+assert.equal((await view(a.id)).draw.archivedAt, null);
 // 移除外面名單；成員的紀錄不能用這個刪
 assert.equal(await D.removeOutsideEntry(env, club(), a.id, xm.entryId), '王小明');
 const memberEntry = q(`SELECT id FROM draw_entries WHERE draw_id=? AND user_id='U1'`, a.id)[0].id;

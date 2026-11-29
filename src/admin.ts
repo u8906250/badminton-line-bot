@@ -6,9 +6,11 @@ import { audit } from './db';
 import { type AppEnv, body, handler } from './http';
 import * as m from './manage';
 import * as ledger from './ledger';
+import { exportFilename, exportLink } from './ledgerexport';
 import * as draws from './draws';
+import * as apply from './apply';
 import { rosterText } from './rostertext';
-import { cancelSession, roster } from './service';
+import { cancelSession, feeOptions, pickFee, roster } from './service';
 import { pushBudget } from './line';
 import { pushChanges, pushText, sessionLabel } from './notify';
 
@@ -41,8 +43,7 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
       return {
         name: club.name,
         timezone: club.timezone,
-        casualFee: club.casual_fee,
-        casualFeeFemale: club.casual_fee_female,
+        casualFees: feeOptions(club),
         rules: club.rules,
         ledgerVisible: !!club.ledger_visible,
         notifyOnOpen: !!club.notify_on_open,
@@ -162,6 +163,15 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
       await log(c, 'season.update', { id: param(c, 'id'), ...input });
     }),
   );
+  // 一鍵新增下一季：照這季複製時段、季費、季打名單（規則在 manage.ts 的 createNextSeason）
+  api.post(
+    `${P}/seasons/:id/next`,
+    handler(async (c) => {
+      const r = await m.createNextSeason(c.env, c.get('club'), param(c, 'id'));
+      await log(c, 'season.createNext', { from: param(c, 'id'), season: r.season, members: r.members, skipped: r.skipped });
+      return { season: r.season, members: r.members, skipped: r.skipped, ...notifyChanges(c, r.changes) };
+    }),
+  );
   api.post(
     `${P}/seasons/:id/members`,
     handler(async (c) => {
@@ -198,11 +208,59 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
     }),
   );
   api.post(
+    `${P}/seasons/:id/members/:uid/amount`,
+    handler(async (c) => {
+      const { amount } = await body(c);
+      const fee = await m.setSeasonFeeAmount(c.env, c.get('club'), param(c, 'id'), param(c, 'uid'), amount);
+      await log(c, 'season.feeAmount', { id: param(c, 'id'), userId: param(c, 'uid'), fee });
+      return { fee };
+    }),
+  );
+  api.post(
+    `${P}/seasons/:id/archive`,
+    handler(async (c) => {
+      const archived = !!(await body(c)).archived;
+      await m.setSeasonArchived(c.env, c.get('club'), param(c, 'id'), archived);
+      await log(c, archived ? 'season.archive' : 'season.unarchive', { id: param(c, 'id') });
+    }),
+  );
+  api.post(
     `${P}/seasons/:id/members/:uid/exempt`,
     handler(async (c) => {
       const { exempt } = await body(c);
       await m.setSeasonFeeExempt(c.env, c.get('club'), param(c, 'id'), param(c, 'uid'), !!exempt);
       await log(c, 'season.feeExempt', { id: param(c, 'id'), userId: param(c, 'uid'), exempt: !!exempt });
+    }),
+  );
+
+  // ---- 臨時報名申請（規則在 apply.ts；申請人那一邊的路由在 api.ts）----
+  api.get(
+    `${P}/sessions/:sid/applications`,
+    handler(async (c) => {
+      const s = await m.getSessionOrThrow(c.env, c.get('club'), param(c, 'sid'));
+      return { session: s, applications: await apply.sessionApplications(c.env, c.get('club'), s.id) };
+    }),
+  );
+  api.get(`${P}/applications/:id`, handler(async (c) => apply.applicationDetail(c.env, c.get('club'), param(c, 'id'))));
+  api.post(
+    `${P}/applications/:id/messages`,
+    handler(async (c) => {
+      await apply.adminMessage(c.env, c.get('club'), param(c, 'id'), c.get('userId'), (await body(c)).body);
+    }),
+  );
+  api.post(
+    `${P}/applications/:id/accept`,
+    handler(async (c) => {
+      const r = await apply.acceptApplication(c.env, c.get('club'), param(c, 'id'), c.get('userId'));
+      await log(c, 'application.accept', { id: param(c, 'id'), ...r });
+      return r;
+    }),
+  );
+  api.post(
+    `${P}/applications/:id/decline`,
+    handler(async (c) => {
+      await apply.declineApplication(c.env, c.get('club'), param(c, 'id'), c.get('userId'), (await body(c)).message);
+      await log(c, 'application.decline', { id: param(c, 'id') });
     }),
   );
 
@@ -230,6 +288,14 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
     handler(async (c) => {
       const removed = await draws.deleteDraw(c.env, c.get('club'), param(c, 'id'));
       await log(c, 'draw.delete', { id: param(c, 'id'), ...removed });
+    }),
+  );
+  api.post(
+    `${P}/draws/:id/archive`,
+    handler(async (c) => {
+      const archived = !!(await body(c)).archived;
+      await draws.setDrawArchived(c.env, c.get('club'), param(c, 'id'), archived);
+      await log(c, archived ? 'draw.archive' : 'draw.unarchive', { id: param(c, 'id') });
     }),
   );
   api.post(
@@ -293,6 +359,14 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
     }),
   );
   api.post(
+    `${P}/sessions/:sid/archive`,
+    handler(async (c) => {
+      const archived = !!(await body(c)).archived;
+      await m.setSessionArchived(c.env, c.get('club'), param(c, 'sid'), archived);
+      await log(c, archived ? 'session.archive' : 'session.unarchive', { id: param(c, 'sid') });
+    }),
+  );
+  api.post(
     `${P}/sessions/:sid/cancel`,
     handler(async (c) => {
       const club = c.get('club');
@@ -311,7 +385,7 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
     handler(async (c) => {
       const input = await body(c);
       const guest = m.str(input.guestName, 20, '朋友名字', false) ?? undefined;
-      const fields = { gender: m.gender(input.gender), level: m.level(input.level) };
+      const fields = { feeAmount: pickFee(c.get('club'), input.fee), level: m.level(input.level) };
       const r = await m.adminRegister(c.env, c.get('club'), param(c, 'sid'), String(input.userId ?? ''), guest, fields);
       await log(c, 'registration.adminCreate', { sessionId: param(c, 'sid'), userId: input.userId, guest, ...fields, ...r });
       return r;
@@ -340,7 +414,16 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
     `${P}/sessions/:sid/attendance`,
     handler(async (c) => {
       const r = await m.attendanceList(c.env, c.get('club'), param(c, 'sid'));
-      return { ...r, casualFee: c.get('club').casual_fee, casualFeeFemale: c.get('club').casual_fee_female };
+      return { ...r, casualFee: c.get('club').casual_fee, casualFees: feeOptions(c.get('club')) };
+    }),
+  );
+  // 全部勾選出席
+  api.post(
+    `${P}/sessions/:sid/attendance`,
+    handler(async (c) => {
+      const updated = await m.setAttendanceAll(c.env, c.get('club'), param(c, 'sid'), c.get('userId'));
+      await log(c, 'attendance.all', { sessionId: param(c, 'sid'), updated });
+      return { updated };
     }),
   );
   // 文字名單：複製貼到群組用（格式在 rostertext.ts）
@@ -361,6 +444,17 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
       const entry = await ledger.addLedgerEntry(c.env, c.get('club'), await body(c), c.get('userId'));
       await log(c, 'ledger.create', entry);
       return { entry };
+    }),
+  );
+  // 匯出 Excel：回傳 10 分鐘內有效的下載連結（相對於 /api），頁面再用瀏覽器開
+  api.post(
+    `${P}/ledger/export`,
+    handler(async (c) => {
+      const b = await body(c);
+      const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
+      const period = await ledger.resolvePeriod(c.env, c.get('club'), { from: text(b.from), to: text(b.to), all: b.all ? '1' : undefined });
+      await log(c, 'ledger.export', period);
+      return { url: await exportLink(c.env, c.get('club').id, c.get('userId'), period), filename: exportFilename(c.get('club'), period) };
     }),
   );
   api.post(

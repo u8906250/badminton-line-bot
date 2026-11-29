@@ -53,6 +53,40 @@ await msg('U2', { type: 'text', text: '選單' });
 assert.equal(replies.length, 1);
 assert.match(replies[0].messages[0].text, /快樂羽球團/);
 
+// 群組報名選臨打費（2026-11-29 起不分男女，球團設定多個價錢、可以加說明）
+{
+  const H = 3_600_000;
+  const at = (h: number) => new Date(Date.now() + h * H).toISOString();
+  q(`INSERT INTO sessions (id, club_id, start_at, end_at, courts, capacity, reg_open_at, reg_close_at, status) VALUES ('w1','c1',?,?,1,10,?,?,'open')`, at(48), at(50), at(-24), at(47));
+  q(`UPDATE clubs SET casual_fee = 250, casual_fees = ? WHERE id = 'c1'`, JSON.stringify([{ amount: 250, label: null }, { amount: 200, label: '學生' }]));
+  const say = async (u: string, t: string) => {
+    replies.length = 0;
+    await msg(u, { type: 'text', text: t });
+    return replies[0]?.messages[0]?.text ?? '';
+  };
+  const feeOf = (u: string, guest: string | null = null) =>
+    q(`SELECT fee_amount FROM registrations WHERE session_id='w1' AND user_id=? AND guest_name IS ? AND status <> 'cancelled'`, u, guest)[0]?.fee_amount;
+  assert.match(await say('U1', '+1 學生'), /^名字U1 報名成功：正取（臨打費 \$200）/, '說明當成選價錢');
+  assert.equal(feeOf('U1'), 200);
+  assert.match(await say('U1', '+1 小美 學生 6級'), /^小美（名字U1 的朋友） 報名成功：正取（臨打費 \$200）/);
+  assert.equal(feeOf('U1', '小美'), 200);
+  assert.match(await say('U2', '+1 $250'), /（臨打費 \$250）/);
+  assert.equal(feeOf('U2'), 250);
+  assert.match(await say('U3', '+1 200'), /（臨打費 \$200）/, '有多個價錢時，剛好等於某個價錢的數字當成選價錢');
+  assert.equal(feeOf('U3'), 200);
+  assert.match(await say('U4', '+1'), /^名字U4 報名成功：正取\n/, '沒選：不寫臨打費，收預設的');
+  assert.equal(feeOf('U4'), null);
+  assert.equal(await say('U5', '+1 $300'), '沒有 $300 這個臨打費。直接打「+1」收 $250；要選其他價錢打「+1 $200」或「+1 學生」');
+  assert.equal(await say('U5', '+1 女'), '臨打費不分男女了。直接打「+1」收 $250；要選其他價錢打「+1 $200」或「+1 學生」');
+  assert.equal(feeOf('U5'), undefined, '寫錯不會報名');
+  assert.equal(q(`SELECT COUNT(*) n FROM registrations WHERE guest_name IN ('女', '學生', '200')`)[0].n, 0, '不會變成朋友的名字');
+  // 只有一個價錢（沒設定 casual_fees）：「+1 200」還是朋友的名字，和以前一樣
+  q(`UPDATE clubs SET casual_fees = NULL WHERE id = 'c1'`);
+  assert.match(await say('U6', '+1 200'), /^200（名字U6 的朋友） 報名成功：正取\n/);
+  assert.equal(feeOf('U6', '200'), null);
+  assert.equal(await say('U6', '+1 女'), '臨打費不分男女了。直接打「+1」收 $250');
+}
+
 console.log('ALL WEBHOOK TESTS PASSED');
 
 // ---- 打開報名頁就自動加入：LINE 確認在群組裡才加 ----
