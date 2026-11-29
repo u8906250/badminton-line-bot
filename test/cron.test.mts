@@ -150,6 +150,18 @@ for (const id of ids) {
   assert.deepEqual(list.map((s: any) => [s.id.slice(-5), s.status]), [['10-17', 'done'], ['10-24', id === 'c09' ? 'cancelled' : 'open'], ['10-31', 'scheduled'], ['11-07', 'scheduled'], ['11-14', 'scheduled']], id);
 }
 
+// ---- 一輪只呼叫 D1 兩次：讀一次（球團、時段、季期、場次、待寄的意見回饋）、寫一次（補場次、季打佔位、推進狀態） ----
+// 免費方案每次執行 10 ms CPU，正式環境每次呼叫約 1 ms；2026-11-29 之前一輪是 3 + 2 × 球團數次（1 團 5 次）
+{
+  let calls = 0;
+  const counted: any = { prepare: (sql: string) => env.DB.prepare(sql), batch: (l: any[]) => { calls++; return env.DB.batch(l); } };
+  for (const fb of [{}, { FEEDBACK_TO: 'a@b.c', RESEND_API_KEY: 'k' }]) {
+    calls = 0;
+    await runCron({ ...env, ...fb, DB: counted }, run(week + 3));
+    assert.equal(calls, 2, `5 個球團一輪也只呼叫兩次（${Object.keys(fb).length ? '意見回饋開著、沒有待寄的' : '意見回饋沒開'}）`);
+  }
+}
+
 // ---- 帳本權限的查詢改寫後，別的球團的季打名單再多也不影響結果 ----
 const clubRow = (id: string) => q(`SELECT * FROM clubs WHERE id=?`, id)[0];
 assert.equal(await L.canViewLedger(env, clubRow('c02'), 'U2', 'member', run(0)), true);

@@ -85,6 +85,12 @@ async function sendEmail(env: Env, f: Feedback): Promise<void> {
  * 把還沒寄出的意見回饋寄給開發者（排程呼叫）。先把次數加一再寄，同一則不會被兩輪排程同時處理。
  * 收件信箱或 RESEND_API_KEY 還沒設定時什麼都不做，留言留著，設定好之後的下一輪會補寄。
  */
+/** 有沒有待寄的意見回饋（排程併在每輪讀資料的 batch 裡，沒有就不用多呼叫一次）；沒開放或沒設寄信金鑰時是 null。 */
+export function feedbackDueStmt(env: Env): D1PreparedStatement | null {
+  if (!feedbackEnabled(env) || !env.RESEND_API_KEY) return null;
+  return env.DB.prepare('SELECT COUNT(*) AS n FROM feedback WHERE emailed_at IS NULL AND attempts < ?').bind(MAX_ATTEMPTS);
+}
+
 export async function deliverFeedback(env: Env, now = Date.now()): Promise<void> {
   if (!feedbackEnabled(env) || !env.RESEND_API_KEY) return;
   const { results } = await env.DB.prepare(

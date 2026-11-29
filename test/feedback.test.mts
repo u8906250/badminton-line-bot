@@ -120,8 +120,8 @@ await runCron(env, DAY2 + 86_400_000 + 360_000);
 assert.deepEqual(mail.tried.slice(n0 + 5).map((t) => t.text.split('\n').at(-1)), ['別人照常', '隔天']);
 assert.equal(q(`SELECT COUNT(*) n FROM feedback WHERE emailed_at IS NULL AND attempts < 5`)[0].n, 0);
 
-// 只寄給開發者：後端沒有讀取意見回饋的函式（管理員也看不到別人寫的）
-assert.deepEqual(Object.keys(F).sort(), ['deliverFeedback', 'feedbackEnabled', 'submitFeedback']);
+// 只寄給開發者：後端沒有讀取意見回饋內容的函式（管理員也看不到別人寫的）；feedbackDueStmt 只數還有幾則待寄，給排程判斷要不要寄
+assert.deepEqual(Object.keys(F).sort(), ['deliverFeedback', 'feedbackDueStmt', 'feedbackEnabled', 'submitFeedback']);
 
 // 球團改名、刪除之後：之前的留言還在，還沒寄的照樣寄得出去（名字是當時存的）
 const LATER = DAY2 + 5 * 86_400_000;

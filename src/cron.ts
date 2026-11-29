@@ -1,11 +1,15 @@
 // 排程：每 5 分鐘執行一次。所有步驟都可重複執行，漏跑一次下一輪會補上。
 //
-// 容量：免費方案每次執行只有 10 ms 的 CPU。推進場次狀態是每輪對所有球團做（三句 SQL，和球團數無關）；
-// 補場次則是每輪只輪到 CLUBS_PER_RUN 個球團，球團多了就是每個球團隔比較久才輪到一次，不會讓單輪的工作量跟著變大。
+// 容量：免費方案每次執行只有 10 ms 的 CPU，而每次 D1 呼叫本身就要約 1 ms（正式環境實測），所以一輪只「讀一次、寫一次」：
+// 讀：輪到的球團、它們的時段、季期、已建好的場次，加上有沒有待寄的意見回饋，一個 batch；
+// 寫：補場次、季期、季打佔位，加上推進所有球團的場次狀態，一個 batch。有待寄的意見回饋才多呼叫。
+// （2026-11-16 查到排程 CPU p50 約 7 ms、p90 超過 10 ms，當時一輪 5 次呼叫、每場各一句季打佔位，11-29 改成這樣。）
+// 推進場次狀態是每輪對所有球團做（三句 SQL，和球團數無關）；補場次則是每輪只輪到 CLUBS_PER_RUN 個球團，
+// 球團多了就是每個球團隔比較久才輪到一次，不會讓單輪的工作量跟著變大。
 // 管理員新增／修改時段、建立季期時會立刻對自己的球團補一次（generateSessions 帶 onlyClubId），不用等輪到。
 
 import type { Club, Env, Schedule, Season, Session } from './types';
-import { deliverFeedback } from './feedback';
+import { deliverFeedback, feedbackDueStmt } from './feedback';
 import { announceOpened } from './notify';
 import { addDays, iso, localDate, weekdayOfDate, zonedToUtc } from './time';
 
@@ -17,11 +21,13 @@ export const RUN_EVERY_MS = 5 * 60_000;
 export const CLUBS_PER_RUN = 5;
 
 export async function runCron(env: Env, now = Date.now()): Promise<void> {
-  await generateSessions(env, now);
-  await advanceStatuses(env, now);
+  const due = feedbackDueStmt(env); // 意見回饋沒開或沒設寄信金鑰時是 null
+  const res = await env.DB.batch([...clubDataStmts(env.DB, now), ...(due ? [due] : [])]);
+  // 補場次之後再推進狀態（同一個 batch 依序執行），剛建好的場次這一輪就會是對的狀態
+  await env.DB.batch([...sessionWrites(env.DB, now, clubData(res)), ...advanceStmts(env.DB, now)]);
   // 通知出問題不能拖累排場次、推進狀態
   await announceOpened(env, now).catch((e) => console.error('announceOpened failed', e));
-  await deliverFeedback(env, now).catch((e) => console.error('deliverFeedback failed', e));
+  if (due && (res[4].results[0] as { n: number }).n > 0) await deliverFeedback(env, now).catch((e) => console.error('deliverFeedback failed', e));
 }
 
 /** 依球團規則算出某場的報名開放與截止時間。 */
@@ -59,41 +65,70 @@ export function seedSeasonStmt(db: D1Database, sessionId: string, seasonId: stri
  * 球團數不超過 CLUBS_PER_RUN 時每輪都是全部；更多時，每個球團最慢每「球團數 ÷ CLUBS_PER_RUN」輪（無條件進位）輪到一次。
  * 從哪裡取起是用時間算的（第幾輪 × CLUBS_PER_RUN），不用另外記進度；回傳的列多了 turn_pos、turn_total 兩欄，不影響使用。
  */
+const TURN_SQL = `SELECT * FROM (SELECT clubs.*, ROW_NUMBER() OVER (ORDER BY id) - 1 AS turn_pos, COUNT(*) OVER () AS turn_total FROM clubs)
+   WHERE turn_total <= ?1
+      OR (turn_pos - (CAST(?2 AS INTEGER) * ?1) % turn_total + turn_total) % turn_total < ?1`;
+const turnBinds = (now: number) => [CLUBS_PER_RUN, Math.floor(now / RUN_EVERY_MS)];
+
 export function clubsForRun(db: D1Database, now: number): D1PreparedStatement {
-  return db
-    .prepare(
-      `SELECT * FROM (SELECT clubs.*, ROW_NUMBER() OVER (ORDER BY id) - 1 AS turn_pos, COUNT(*) OVER () AS turn_total FROM clubs)
-       WHERE turn_total <= ?1
-          OR (turn_pos - (CAST(?2 AS INTEGER) * ?1) % turn_total + turn_total) % turn_total < ?1
-       ORDER BY turn_pos`,
-    )
-    .bind(CLUBS_PER_RUN, Math.floor(now / RUN_EVERY_MS));
+  return db.prepare(`${TURN_SQL} ORDER BY turn_pos`).bind(...turnBinds(now));
 }
+
+/**
+ * 補場次要讀的資料，一個 batch：這一輪的球團（輪到的那幾個，或指定的一個）、它們使用中的時段、還沒結束的季期、
+ * 已經建好、還沒打完的場次（最早也是一天內開始的，往前多抓一天當餘裕）。?1、?2 是選球團的參數，?3 是時間下限。
+ */
+function clubDataStmts(db: D1Database, now: number, onlyClubId?: string): D1PreparedStatement[] {
+  const scope = onlyClubId ? 'SELECT ?1 WHERE ?2 IS NULL' : `SELECT id FROM (${TURN_SQL})`;
+  const binds = onlyClubId ? [onlyClubId, null] : turnBinds(now);
+  const since = iso(now - 2 * DAY_MS);
+  return [
+    db.prepare(`SELECT * FROM clubs WHERE id IN (${scope})`).bind(...binds),
+    db.prepare(`SELECT * FROM schedules WHERE active = 1 AND club_id IN (${scope})`).bind(...binds),
+    db.prepare(`SELECT * FROM seasons WHERE end_date >= ?3 AND club_id IN (${scope})`).bind(...binds, since.slice(0, 10)),
+    db.prepare(`SELECT id, club_id, season_id, end_at FROM sessions WHERE start_at > ?3 AND club_id IN (${scope})`).bind(...binds, since),
+  ];
+}
+
+type ExistingSession = Pick<Session, 'id' | 'club_id' | 'season_id' | 'end_at'>;
+interface ClubData {
+  clubs: Club[];
+  schedules: Schedule[];
+  seasons: Season[];
+  sessions: ExistingSession[];
+}
+const clubData = (res: D1Result[]): ClubData => ({
+  clubs: res[0].results as Club[],
+  schedules: res[1].results as Schedule[],
+  seasons: res[2].results as Season[],
+  sessions: res[3].results as ExistingSession[],
+});
 
 /**
  * 依每週時段補齊未來 4 週的場次；這個時段有進行中的季期時，把季打成員寫入正取。
  * onlyClubId：只處理這個球團（管理員改了時段或季期，要立刻生效）；沒帶就是排程，處理這一輪輪到的球團。
  */
 export async function generateSessions(env: Env, now: number, onlyClubId?: string): Promise<void> {
-  const { results: clubs } = onlyClubId
-    ? await env.DB.prepare('SELECT * FROM clubs WHERE id = ?').bind(onlyClubId).all<Club>()
-    : await clubsForRun(env.DB, now).all<Club>();
+  const writes = sessionWrites(env.DB, now, clubData(await env.DB.batch(clubDataStmts(env.DB, now, onlyClubId))));
+  if (writes.length) await env.DB.batch(writes);
+}
+
+/**
+ * 補場次要寫的語句：還沒建的場次、季期晚於場次建立時補上 season_id，最後一句把這些球團還沒打完、有季期的場次
+ * 補齊季打佔位（INSERT OR IGNORE，已經有的那筆含請假不動）。用 SQL 直接加進季打名單的人（seed.sql）也是靠這一句
+ * 出現在已建好的場次。之前是每一場各一句，場次多了語句就多；現在不管幾場都是一句。
+ */
+function sessionWrites(db: D1Database, now: number, data: ClubData): D1PreparedStatement[] {
   const nowStr = iso(now);
-
-  for (const club of clubs) {
-    const [sch, sea, ses] = await env.DB.batch([
-      env.DB.prepare('SELECT * FROM schedules WHERE club_id = ? AND active = 1').bind(club.id),
-      env.DB.prepare('SELECT * FROM seasons WHERE club_id = ?').bind(club.id),
-      // 已經建好的場次。還沒打完的場次最早也是一天內開始的，往前多抓一天當餘裕
-      env.DB.prepare('SELECT id, season_id, end_at FROM sessions WHERE club_id = ? AND start_at > ?').bind(club.id, iso(now - 2 * DAY_MS)),
-    ]);
-    const schedules = sch.results as Schedule[];
-    const seasons = sea.results as Season[];
+  const stmts: D1PreparedStatement[] = [];
+  const withSeasons: string[] = [];
+  for (const club of data.clubs) {
+    const schedules = data.schedules.filter((sc) => sc.club_id === club.id);
     if (!schedules.length) continue;
-    const existing = new Map((ses.results as Pick<Session, 'id' | 'season_id' | 'end_at'>[]).map((s) => [s.id, s]));
-
+    const seasons = data.seasons.filter((se) => se.club_id === club.id);
+    if (seasons.length) withSeasons.push(club.id);
+    const existing = new Map(data.sessions.filter((s) => s.club_id === club.id).map((s) => [s.id, s]));
     const today = localDate(now, club.timezone);
-    const stmts: D1PreparedStatement[] = [];
 
     for (let i = 0; i <= DAYS_AHEAD; i++) {
       const date = addDays(today, i);
@@ -109,39 +144,51 @@ export async function generateSessions(env: Env, now: number, onlyClubId?: strin
         if (have) {
           // 已經有這一場：不用重算時間（換算時區是這裡最花 CPU 的部分），只看它結束了沒
           if (Date.parse(have.end_at) <= now) continue;
+          // 季期晚於場次建立時，補上 season_id
+          if (season && have.season_id === null) {
+            stmts.push(db.prepare('UPDATE sessions SET season_id = ? WHERE id = ? AND season_id IS NULL').bind(season.id, sid));
+          }
         } else {
           const { startTs, endTs } = slotTimes(club, date, sc.start_time, sc.end_time);
           if (endTs <= now) continue;
           const { openTs, closeTs } = regWindow(club, startTs);
           stmts.push(
-            env.DB.prepare(
+            db.prepare(
               `INSERT OR IGNORE INTO sessions
                  (id, club_id, schedule_id, season_id, start_at, end_at, venue, court_no, courts, capacity, reg_open_at, reg_close_at, status)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled')`,
             ).bind(sid, club.id, sc.id, season?.id ?? null, iso(startTs), iso(endTs), sc.venue, sc.court_no, sc.courts, sc.capacity, iso(openTs), iso(closeTs)),
           );
         }
-
-        if (season) {
-          // 季期晚於場次建立時，補上 season_id
-          if (!have || have.season_id === null) {
-            stmts.push(env.DB.prepare('UPDATE sessions SET season_id = ? WHERE id = ? AND season_id IS NULL').bind(season.id, sid));
-          }
-          // 每輪都補一次季打佔位：用 SQL 直接加進季打名單的人（seed.sql）靠這裡才會出現在已建好的場次
-          stmts.push(seedSeasonStmt(env.DB, sid, season.id, nowStr));
-        }
       }
     }
-    if (stmts.length) await env.DB.batch(stmts);
   }
+  if (withSeasons.length) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO registrations (id, session_id, user_id, kind, status, queued_at, updated_at)
+           SELECT s.id || '_s_' || sm.user_id, s.id, sm.user_id, 'season', 'confirmed', ?1, ?1
+           FROM sessions s JOIN season_members sm ON sm.season_id = s.season_id
+           WHERE s.club_id IN (${withSeasons.map((_, i) => `?${i + 3}`).join(', ')})
+             AND s.start_at > ?2 AND s.end_at > ?1 AND s.status NOT IN ('cancelled', 'done')`,
+        )
+        .bind(nowStr, iso(now - 2 * DAY_MS), ...withSeasons),
+    );
+  }
+  return stmts;
 }
 
 /** 依時間推進場次狀態：scheduled → open → closed → done。 */
-export async function advanceStatuses(env: Env, now: number): Promise<void> {
+function advanceStmts(db: D1Database, now: number): D1PreparedStatement[] {
   const t = iso(now);
-  await env.DB.batch([
-    env.DB.prepare(`UPDATE sessions SET status = 'done' WHERE status IN ('scheduled', 'open', 'closed') AND end_at <= ?`).bind(t),
-    env.DB.prepare(`UPDATE sessions SET status = 'closed' WHERE status IN ('scheduled', 'open') AND reg_close_at <= ?`).bind(t),
-    env.DB.prepare(`UPDATE sessions SET status = 'open' WHERE status = 'scheduled' AND reg_open_at <= ? AND reg_close_at > ?`).bind(t, t),
-  ]);
+  return [
+    db.prepare(`UPDATE sessions SET status = 'done' WHERE status IN ('scheduled', 'open', 'closed') AND end_at <= ?`).bind(t),
+    db.prepare(`UPDATE sessions SET status = 'closed' WHERE status IN ('scheduled', 'open') AND reg_close_at <= ?`).bind(t),
+    db.prepare(`UPDATE sessions SET status = 'open' WHERE status = 'scheduled' AND reg_open_at <= ? AND reg_close_at > ?`).bind(t, t),
+  ];
+}
+
+export async function advanceStatuses(env: Env, now: number): Promise<void> {
+  await env.DB.batch(advanceStmts(env.DB, now));
 }
