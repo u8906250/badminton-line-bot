@@ -130,20 +130,20 @@ assert.deepEqual(e4.slice(1, 3).map((e: any) => e.category), ['shuttle', 'venue'
 assert.equal((await L.listLedgerEntries(env, club(), ALL)).length, 6);
 
 // 預設期間：今天所在的季期；不在任何季期內則全部
-assert.deepEqual(await L.resolvePeriod(env, club(), {}, NOW), Q4);
+// 沒指定期間：全部（2026-12-13 起；之前是今天落在的季期）
+assert.deepEqual(await L.resolvePeriod(env, club(), {}, NOW), ALL);
 assert.deepEqual(await L.resolvePeriod(env, club(), {}, Date.parse('2027-02-01T00:00:00.000Z')), ALL);
 assert.deepEqual(await L.resolvePeriod(env, club(), { all: '1' }, NOW), ALL);
 assert.deepEqual(await L.resolvePeriod(env, club(), Q3, NOW), Q3);
-// 台北 10/1 00:30 已經是 Q4（UTC 還在 9/30）
-assert.deepEqual(await L.resolvePeriod(env, club(), {}, Date.parse('2026-09-30T16:30:00.000Z')), Q4);
 await assert.rejects(L.resolvePeriod(env, club(), { from: '2026-10-01', to: '2026-09-01' }, NOW), isUserError(/不能早於/));
 await assert.rejects(L.resolvePeriod(env, club(), { from: '10/1' }, NOW), isUserError(/YYYY-MM-DD/));
 
 // 記帳頁資料
 const view = await L.ledgerView(env, club(), {}, NOW);
-assert.equal(view.from, '2026-10-01');
-assert.equal(view.summary.balance, 3850);
-assert.equal(view.entries.length, 4);
+assert.deepEqual([view.from, view.to], [null, null], '打開記帳預設是全部');
+assert.equal(view.summary.balance, sa.balance);
+assert.equal((await L.ledgerView(env, club(), Q4, NOW)).summary.balance, 3850);
+assert.equal(view.entries.length, q(`SELECT COUNT(*) n FROM ledger_entries WHERE club_id = 'c1'`)[0].n, '全部的收支都列出來');
 assert.deepEqual(view.seasons[0], { name: '第四季', startDate: '2026-10-01', endDate: '2026-12-31' });
 // 不同時段、日期一樣的季期：期間選單併成一個選項（同名的不重複）
 q(`INSERT INTO seasons (id, club_id, name, start_date, end_date, fee) VALUES ('q4w','c1','週三第四季','2026-10-01','2026-12-31',0),('q4x','c1','第四季','2026-10-01','2026-12-31',0)`);

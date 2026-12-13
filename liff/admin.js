@@ -705,7 +705,7 @@
 
   /** 帳本畫面。canEdit = 管理員的「記帳」（可新增、刪除）；否則是季打成員的「帳本」（只能看）。 */
   async function ledgerPage(p, canEdit) {
-    // 沒指定期間時由後端決定：進行中的季期，沒有就看全部
+    // 沒指定期間時看全部（後端的預設）
     const qs = p.all ? '?all=1' : p.from ? `?from=${enc(p.from)}&to=${enc(p.to)}` : '';
     const { from, to, summary: s, entries, seasons } = await api(`/ledger${qs}`);
     ledgerShown = { from, to };

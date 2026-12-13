@@ -40,8 +40,8 @@ export interface Period {
 }
 
 /**
- * 查詢參數 → 期間。all = 不限；有 from / to 就照給的；
- * 都沒給時，今天落在哪個季期就看那一季，不在任何季期內則不限。
+ * 查詢參數 → 期間。有 from / to 就照給的；all 或都沒給 = 不限（全部）。
+ * 打開記帳、帳本預設就是全部（使用者 2026-12-13 要求；之前預設是今天落在的那個季期）。
  */
 export async function resolvePeriod(
   env: Env,
@@ -49,18 +49,13 @@ export async function resolvePeriod(
   q: Record<string, string | undefined>,
   now = Date.now(),
 ): Promise<Period> {
-  if (q.all) return { from: null, to: null };
-  if (q.from || q.to) {
+  if (!q.all && (q.from || q.to)) {
     const from = q.from ? ymd(q.from, '開始日期') : null;
     const to = q.to ? ymd(q.to, '結束日期') : null;
     if (from && to && to < from) throw new UserError('結束日期不能早於開始日期');
     return { from, to };
   }
-  const today = localDate(now, club.timezone);
-  const se = await env.DB.prepare('SELECT start_date, end_date FROM seasons WHERE club_id = ? AND start_date <= ? AND end_date >= ?')
-    .bind(club.id, today, today)
-    .first<{ start_date: string; end_date: string }>();
-  return se ? { from: se.start_date, to: se.end_date } : { from: null, to: null };
+  return { from: null, to: null };
 }
 
 export interface FeeTotals {
