@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS club_members (
   role TEXT NOT NULL CHECK (role IN ('owner','admin','member')),
   nickname TEXT,
   joined_at TEXT NOT NULL,
+  notify_apply INTEGER NOT NULL DEFAULT 0,           -- 管理員自己選的：有新的臨時申請時私訊我（每次 1 則推播額度）
   PRIMARY KEY (club_id, user_id)
 );
 
@@ -186,40 +187,26 @@ CREATE TABLE IF NOT EXISTS draw_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_draw_entries_draw ON draw_entries(draw_id);
 
--- 臨時報名申請（apply.ts）：不在 LINE 群組裡的人用某一場的公開連結申請那一場臨打（場次報名中才收），不用 LINE 登入，
--- 和管理員在網頁上來回留言（不經過 LINE），管理員按「確認加入」才報名。
--- 申請人：第一次申請時發一把隨機金鑰，存在他手機的瀏覽器和專屬連結裡；資料庫只存雜湊。
-CREATE TABLE IF NOT EXISTS applicants (
-  id TEXT PRIMARY KEY,                               -- 'apl_xxxxxxxx'
-  club_id TEXT NOT NULL REFERENCES clubs(id),
-  key_hash TEXT NOT NULL UNIQUE,                     -- 金鑰的 SHA-256
-  name TEXT NOT NULL,
-  user_id TEXT REFERENCES users(line_user_id),       -- 第一次被確認加入時建立的 ext_ 使用者（不加入 club_members）；NULL = 還沒被確認過
-  ip_hash TEXT,                                      -- 建立時的來源（加了金鑰的雜湊），擋同一個來源大量申請
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_applicants_club ON applicants(club_id, created_at);
-
+-- 臨時報名申請（apply.ts）：不在 LINE 群組裡的人從某一場的公開連結打開官方帳號的聊天室申請那一場臨打（場次報名中才收），
+-- 之後直接在聊天室和管理員對話（管理員在管理頁回覆），管理員按「確認加入」才報名。
 -- 一次申請 = 申請人想打的某一場。同一個人同一場只能有一筆進行中（等待確認或已確認）的申請。
 CREATE TABLE IF NOT EXISTS applications (
   id TEXT PRIMARY KEY,                               -- 'ap_xxxxxxxx'
   club_id TEXT NOT NULL REFERENCES clubs(id),
-  applicant_id TEXT NOT NULL REFERENCES applicants(id),
+  user_id TEXT NOT NULL REFERENCES users(line_user_id), -- 申請人的 LINE（不加入 club_members）
   session_id TEXT NOT NULL REFERENCES sessions(id),
-  level INTEGER CHECK (level BETWEEN 1 AND 18),      -- 申請時填的程度
   status TEXT NOT NULL CHECK (status IN ('pending','accepted','declined','withdrawn')),
   registration_id TEXT,                              -- 確認加入後的那筆報名
   decided_by TEXT,                                   -- 確認或婉拒的管理員
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,                          -- 最後一次有動靜（留言、狀態改變），管理頁面依這個排
-  admin_read_id INTEGER NOT NULL DEFAULT 0,          -- 管理員看過的最後一則留言 id（之後申請人的留言算新留言）
-  applicant_read_id INTEGER NOT NULL DEFAULT 0,      -- 申請人看過的最後一則留言 id
-  fee_amount INTEGER                                 -- 申請時選的臨打費（球團設了多個價錢時才有），確認時帶進報名；NULL = 預設的臨打費
+  admin_read_id INTEGER NOT NULL DEFAULT 0           -- 管理員看過的最後一則留言 id（之後申請人的留言算新留言）
 );
 CREATE INDEX IF NOT EXISTS idx_applications_club ON applications(club_id, status, updated_at);
-CREATE INDEX IF NOT EXISTS idx_applications_applicant ON applications(applicant_id);
+CREATE INDEX IF NOT EXISTS idx_applications_user ON applications(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_applications_session ON applications(session_id);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_applications_open ON applications(applicant_id, session_id)
+CREATE INDEX IF NOT EXISTS idx_applications_registration ON applications(registration_id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_applications_open ON applications(user_id, session_id)
   WHERE status IN ('pending', 'accepted');
 
 CREATE TABLE IF NOT EXISTS application_messages (
@@ -228,6 +215,7 @@ CREATE TABLE IF NOT EXISTS application_messages (
   author TEXT NOT NULL CHECK (author IN ('applicant','admin','system')),
   author_id TEXT,                                    -- 留言的管理員；申請人與系統訊息是 NULL
   body TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  send_error TEXT                                    -- 管理員留言、系統通知傳到對方 LINE 失敗的原因（例如推播額度用完）；NULL = 送出了或不用送
 );
 CREATE INDEX IF NOT EXISTS idx_application_messages ON application_messages(application_id, id);

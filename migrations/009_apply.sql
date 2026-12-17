@@ -2,6 +2,9 @@
 --   npx wrangler d1 execute badminton --remote --file=migrations/009_apply.sql
 -- clubs.apply_open 預設 0：公開的申請頁關著，由管理員在「管理 → 申請」打開。新的資料表和 schema.sql 相同。
 ALTER TABLE clubs ADD COLUMN apply_open INTEGER NOT NULL DEFAULT 0;
+-- 先跑過新版 db:init 的資料庫已經有 014 之後的新表（這時一定是空的），刪掉照當時的樣子建，後面的檔案才接得上
+DROP TABLE IF EXISTS application_messages;
+DROP TABLE IF EXISTS applications;
 
 -- 臨時報名申請（apply.ts）：不在 LINE 群組裡的人用公開連結申請某一場臨打，不用 LINE 登入，
 -- 和管理員在網頁上來回留言（不經過 LINE），管理員按「確認加入」才報名。

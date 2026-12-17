@@ -40,6 +40,9 @@ main { padding: 10px 16px 40px; display: grid; gap: 12px; }
 button { font: inherit; font-size: 14px; border-radius: 8px; padding: 8px 14px; border: 1px solid var(--line);
          background: transparent; color: var(--ink); cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+a.button { display: block; text-align: center; text-decoration: none; font-size: 15px; border-radius: 8px; padding: 11px 14px; }
+a.button.primary { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.steps { margin: 14px 0; padding-left: 20px; font-size: 14px; display: grid; gap: 4px; }
 button.danger { color: var(--danger); border-color: var(--danger); }
 button.small { padding: 4px 10px; font-size: 13px; white-space: nowrap; flex-shrink: 0; }
 button:disabled { opacity: .5; }

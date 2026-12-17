@@ -2,6 +2,7 @@ import type { Club, Env, Session } from './types';
 import { isExternal, openNoticeEnabled } from './types';
 import type { Promoted, Roster } from './service';
 import { type LineMessage, type MentionPart, type PushBudget, mentionText, push, pushBudget, text } from './line';
+import { noticeRegistration } from './applychat';
 import { audit, getClub, upcomingSessions } from './db';
 import { formatLocal, iso } from './time';
 
@@ -9,15 +10,18 @@ export const liffUrl = (env: Env, club: Club): string => `https://liff.line.me/$
 
 export const sessionLabel = (club: Club, s: Session): string => formatLocal(Date.parse(s.start_at), club.timezone);
 
-/** 通知的開頭：@報名人（代朋友報的再加上朋友名字）。不在 LINE 上的人沒辦法 @，改用名字。 */
+/**
+ * 通知的開頭：@報名人（代朋友報的再加上朋友名字）。不在群組裡的人沒辦法 @（LINE 會拒絕整則訊息），改用名字：
+ * 不在 LINE 上的人，和從臨時申請進來、不是球團成員的人。
+ */
 async function addressee(env: Env, club: Club, p: Promoted): Promise<MentionPart[]> {
-  if (!isExternal(p.user_id)) return [{ userId: p.user_id }, p.guest_name ? ` 你的朋友 ${p.guest_name} ` : ' '];
   const r = await env.DB.prepare(
-    `SELECT COALESCE(m.nickname, u.display_name) AS name FROM users u
+    `SELECT COALESCE(m.nickname, u.display_name) AS name, m.user_id IS NOT NULL AS member FROM users u
      LEFT JOIN club_members m ON m.club_id = ? AND m.user_id = u.line_user_id WHERE u.line_user_id = ?`,
   )
     .bind(club.id, p.user_id)
-    .first<{ name: string }>();
+    .first<{ name: string; member: number }>();
+  if (r?.member && !isExternal(p.user_id)) return [{ userId: p.user_id }, p.guest_name ? ` 你的朋友 ${p.guest_name} ` : ' '];
   const name = r?.name ?? '非 LINE 成員';
   return [p.guest_name ? `${name} 的朋友 ${p.guest_name} ` : `${name} `];
 }
@@ -33,7 +37,12 @@ export async function pushPromoted(env: Env, club: Club, s: Session, p: Promoted
   } catch (e) {
     console.error('push promotion notice failed', e);
   }
+  await noticePromoted(env, club, s, p);
 }
+
+/** 遞補的人是從臨時申請進來的（不在群組裡，看不到群組通知）：另外傳給他。 */
+export const noticePromoted = (env: Env, club: Club, s: Session, p: Promoted): Promise<void> =>
+  noticeRegistration(env, club, s, p.id, '你已從候補遞補為正取');
 
 /** 管理員操作造成的名單變動（遞補、退回候補），合併成一則推播。 */
 export async function pushChanges(
@@ -54,6 +63,8 @@ export async function pushChanges(
   } catch (e) {
     console.error('push changes failed', e);
   }
+  for (const { session, p } of changes.promoted) await noticePromoted(env, club, session, p);
+  for (const { session, p } of changes.demoted) await noticeRegistration(env, club, session, p.id, '因為名額調整，你改為候補');
 }
 
 export async function pushText(env: Env, club: Club, message: string): Promise<void> {

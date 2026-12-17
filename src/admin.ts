@@ -9,9 +9,10 @@ import * as ledger from './ledger';
 import { exportFilename, exportLink } from './ledgerexport';
 import * as draws from './draws';
 import * as apply from './apply';
+import { noticeRegistration, noticeSession } from './applychat';
 import { rosterText } from './rostertext';
 import { cancelSession, feeOptions, pickFee, roster } from './service';
-import { pushBudget } from './line';
+import { getBasicId, pushBudget } from './line';
 import { pushChanges, pushText, sessionLabel } from './notify';
 
 const P = '/clubs/:clubId/admin';
@@ -47,6 +48,9 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
         rules: club.rules,
         ledgerVisible: !!club.ledger_visible,
         notifyOnOpen: !!club.notify_on_open,
+        // 這位管理員自己的設定：有新的臨時申請時私訊他；lineId 給頁面組加好友的連結
+        notifyApply: await apply.getNotifyApply(c.env, club, c.get('userId')),
+        lineId: await getBasicId(c.env),
         // false = 開放報名通知鎖住，設定頁改顯示「請管理員在群組輸入名單或選單」
         openNotice: openNoticeEnabled(c.env),
         regOpenDaysBefore: club.reg_open_days_before,
@@ -62,6 +66,15 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
       const input = await body(c);
       await m.updateSettings(c.env, c.get('club'), input);
       await log(c, 'club.settings', input);
+    }),
+  );
+
+  api.post(
+    `${P}/notify-apply`,
+    handler(async (c) => {
+      const on = !!(await body(c)).on;
+      await apply.setNotifyApply(c.env, c.get('club'), c.get('userId'), on);
+      await log(c, 'member.notifyApply', { on });
     }),
   );
 
@@ -233,7 +246,8 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
     }),
   );
 
-  // ---- 臨時報名申請（規則在 apply.ts；申請人那一邊的路由在 api.ts）----
+  // ---- 臨時報名申請（規則在 apply.ts；申請人在官方帳號的聊天室，訊息從 webhook 進來）----
+  // sendError = 沒傳到對方 LINE 的原因（例如推播額度用完），頁面提示管理員
   api.get(
     `${P}/sessions/:sid/applications`,
     handler(async (c) => {
@@ -245,7 +259,7 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
   api.post(
     `${P}/applications/:id/messages`,
     handler(async (c) => {
-      await apply.adminMessage(c.env, c.get('club'), param(c, 'id'), c.get('userId'), (await body(c)).body);
+      return apply.adminMessage(c.env, c.get('club'), param(c, 'id'), c.get('userId'), (await body(c)).body);
     }),
   );
   api.post(
@@ -259,8 +273,9 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
   api.post(
     `${P}/applications/:id/decline`,
     handler(async (c) => {
-      await apply.declineApplication(c.env, c.get('club'), param(c, 'id'), c.get('userId'), (await body(c)).message);
+      const r = await apply.declineApplication(c.env, c.get('club'), param(c, 'id'), c.get('userId'), (await body(c)).message);
       await log(c, 'application.decline', { id: param(c, 'id') });
+      return r;
     }),
   );
 
@@ -378,6 +393,7 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
       if (input.notify !== false) {
         c.executionCtx.waitUntil(pushText(c.env, club, `${sessionLabel(club, s)} 這場取消了${reason ? `（${reason}）` : ''}`));
       }
+      c.executionCtx.waitUntil(noticeSession(c.env, club, s, `這場取消了${reason ? `（${reason}）` : ''}`));
     }),
   );
   api.post(
@@ -396,6 +412,8 @@ export function registerAdminRoutes(api: Hono<AppEnv>): void {
     handler(async (c) => {
       const changes = await m.adminCancelRegistration(c.env, c.get('club'), param(c, 'sid'), param(c, 'rid'));
       await log(c, 'registration.adminCancel', { sessionId: param(c, 'sid'), registrationId: param(c, 'rid') });
+      const s = await m.getSessionOrThrow(c.env, c.get('club'), param(c, 'sid'));
+      c.executionCtx.waitUntil(noticeRegistration(c.env, c.get('club'), s, param(c, 'rid'), '管理員取消了你的報名'));
       return notifyChanges(c, changes);
     }),
   );

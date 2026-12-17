@@ -430,14 +430,12 @@
     toast(`已移出${changesText(r)}`);
   };
 
-  // ---------- 臨時報名申請（不在群組的人用公開連結申請，在這裡來回留言、確認加入） ----------
+  // ---------- 臨時報名申請（不在群組的人從公開連結到 LINE 聊天室申請，在這裡回覆、確認加入） ----------
 
   const APPLY_STATUS = { pending: '等待確認', accepted: '已確認', declined: '已婉拒', withdrawn: '對方已取消' };
   const regText = (r) => (!r ? '' : r.status === 'confirmed' ? '正取' : r.status === 'waitlist' ? `候補第 ${r.position} 位` : '報名已取消');
-  const applyWho = (a) => `${esc(a.name)}${a.level ? `<span class="lv">${a.level}級</span>` : ''}`;
   const applyMeta = (a) => dots(
     a.session.status === 'cancelled' && '場次已取消',
-    feeChoices() && a.feeAmount != null && `臨打費 ${esc(feeText(App.state.me.club.casualFees.find((o) => o.amount === a.feeAmount) || { amount: a.feeAmount, label: null }))}`,
     a.acceptedBefore ? `之前來過 ${a.acceptedBefore} 次` : '第一次申請',
   );
 
@@ -450,14 +448,14 @@
       ? '這一場報名中，對方現在就能申請。'
       : s.status === 'scheduled'
         ? `這一場還沒開放報名：連結可以先貼，${fmt(s.reg_open_at)} 開放後對方才能送出申請。`
-        : '這一場已經不收申請了；已經在申請的人照樣可以留言。';
+        : '這一場已經不收申請了；已經在申請的人照樣可以對話。';
     const card = (a) => `
       <section class="card">
-        <div class="row"><h2>${applyWho(a)}</h2>
+        <div class="row"><h2>${esc(a.name)}</h2>
           <span class="check">${a.unread ? `<span class="badge open">新留言 ${a.unread}</span>` : ''}<span class="badge ${a.status === 'pending' ? 'open' : ''}">${APPLY_STATUS[a.status]}</span></span></div>
         <div class="meta">${applyMeta(a)}</div>
         ${a.lastMessage ? `<div class="note meta" style="margin-top:6px">${a.lastMessage.author === 'admin' ? '管理員：' : a.lastMessage.author === 'system' ? '' : `${esc(a.name)}：`}${esc(a.lastMessage.body.length > 60 ? `${a.lastMessage.body.slice(0, 60)}…` : a.lastMessage.body)}</div>` : ''}
-        <div class="actions"><button data-act="aApplyOpen" data-id="${esc(a.id)}">${a.status === 'pending' ? '留言／確認' : '打開'}</button></div>
+        <div class="actions"><button data-act="aApplyOpen" data-id="${esc(a.id)}">${a.status === 'pending' ? '回覆／確認' : '打開'}</button></div>
       </section>`;
     return `
       <div><button data-act="back" data-view="a-sessions">← 返回</button></div>
@@ -467,7 +465,7 @@
         <h2 style="margin-top:12px">臨時申請連結</h2>
         <input id="applyLink" readonly value="${esc(link)}">
         <div class="actions"><button data-act="aApplyCopy">複製連結</button></div>
-        <div class="hint" style="margin-top:8px">${state}把連結貼到 FB 社團等地方，對方不用 LINE，填名字就能申請這一場；你們在這裡來回留言（不經過 LINE、不推播，對方打開頁面才看得到），按「確認加入」才會報名。對方看得到這一場的時間、地點、剩幾個名額，以及臨打費、球團規則，看不到名單。</div>
+        <div class="hint" style="margin-top:8px">${state}把連結傳給對方或貼到 FB 社團：他按「用 LINE 申請」，會打開官方帳號的聊天室、送出打好的訊息就完成申請，不用加入群組。他在聊天室說的話會出現在這裡，你的回覆會傳到他的 LINE。按「確認加入」才會報名。對方看得到這一場的時間、地點、剩幾個名額，以及臨打費、球團規則，看不到名單。<br>回覆、確認、婉拒每次用 1 則推播額度；對方傳來的不用。對方沒把官方帳號加好友的話，只有他上次傳訊息後 7 天內收得到。<br>想在有新申請時收到 LINE 通知，到「設定」最下面的「我的通知」打開。</div>
       </section>
       ${applications.map(card).join('') || '<div class="card empty">這一場還沒有人申請</div>'}`;
   };
@@ -486,11 +484,14 @@
   };
   App.actions.aApplyOpen = (d) => App.go('a-apply', { id: d.id });
 
+  const unsent = (x) => (x.sendError ? `<span class="who">沒有傳到對方的 LINE：${esc(x.sendError)}</span>` : '');
   const applyThread = (messages, name) => messages.map((x) => {
-    if (x.author === 'system') return `<div class="msg sys">${esc(x.body)}・${fmt(x.createdAt)}</div>`;
+    if (x.author === 'system') return `<div class="msg sys">${esc(x.body)}・${fmt(x.createdAt)}${unsent(x)}</div>`;
     const who = x.author === 'admin' ? `${esc(x.authorName || '管理員')}` : esc(name);
-    return `<div class="msg${x.author === 'admin' ? ' me' : ''}"><span class="who">${who}・${fmt(x.createdAt)}</span>${esc(x.body)}</div>`;
-  }).join('') || '<div class="hint">還沒有留言</div>';
+    return `<div class="msg${x.author === 'admin' ? ' me' : ''}"><span class="who">${who}・${fmt(x.createdAt)}</span>${esc(x.body)}${unsent(x)}</div>`;
+  }).join('') || '<div class="hint">他還沒有說話</div>';
+  // 確認、婉拒、留言之後的提示：有沒有傳到對方的 LINE
+  const sentText = (r) => (r.sendError ? `，但沒有通知到對方（${r.sendError}）` : '，已通知對方');
 
   App.views['a-apply'] = async ({ id }) => {
     const { application: a, messages, registration } = await A(`/applications/${enc(id)}`);
@@ -510,7 +511,7 @@
     return `
       <div><button data-act="back" data-view="a-session-apply" data-sid="${esc(a.session.id)}">← 返回</button></div>
       <section class="card">
-        <div class="row"><h2>${applyWho(a)}</h2><span class="badge ${a.status === 'pending' ? 'open' : ''}">${APPLY_STATUS[a.status]}${registration ? `：${regText(registration)}` : ''}</span></div>
+        <div class="row"><h2>${esc(a.name)}</h2><span class="badge ${a.status === 'pending' ? 'open' : ''}">${APPLY_STATUS[a.status]}${registration ? `：${regText(registration)}` : ''}</span></div>
         <div class="meta">申請 ${fmt(a.session.startAt)}–${timeOnly(a.session.endAt)}${applyMeta(a) ? ` ・ ${applyMeta(a)}` : ''}</div>
         <div class="meta">${place(a.session.venue, a.session.courtNo)}</div>
         ${canDecide ? `
@@ -518,12 +519,12 @@
           <button class="primary" data-act="aApplyAccept" data-id="${esc(a.id)}" data-name="${esc(a.name)}">確認加入</button>
           <button data-act="aApplyDecline" data-id="${esc(a.id)}" data-name="${esc(a.name)}">婉拒</button>
         </div>
-        <div class="hint" style="margin-top:8px">確認加入會直接報名這一場（不受報名開放、截止時間限制；名額滿了排候補），名單上和其他臨打一樣，點名收費照常。不推播。</div>` : ''}
-        ${a.status === 'accepted' ? '<div class="hint" style="margin-top:8px">要取消他的報名，到「場次 → 名單管理」。對方也可以在申請頁自己取消。</div>' : ''}
+        <div class="hint" style="margin-top:8px">確認加入會直接報名這一場（不受報名開放、截止時間限制；名額滿了排候補），名單上和其他臨打一樣，臨打費在點名收費時改。結果會傳到他的 LINE。</div>` : ''}
+        ${a.status === 'accepted' ? '<div class="hint" style="margin-top:8px">要取消他的報名，到「場次 → 名單管理」，系統會通知他。對方也可以在聊天室輸入「取消報名」。</div>' : ''}
       </section>
       <section class="card">
-        <h2>留言</h2>
-        <div class="hint">只在網頁上，不經過 LINE。對方打開申請頁才看得到。</div>
+        <h2>LINE 對話</h2>
+        <div class="hint">對方在官方帳號的聊天室說的話會出現在這裡；你送出的會傳到他的 LINE，每次用 1 則推播額度。</div>
         <div class="thread" id="apThread">${applyThread(messages, a.name)}</div>
         <form class="reply" data-form="aApplyMessage" data-id="${esc(a.id)}">
           <textarea name="body" rows="3" maxlength="500" required placeholder="回覆 ${esc(a.name)}"></textarea>
@@ -533,18 +534,18 @@
   };
 
   App.forms.aApplyMessage = async (fd, d) => {
-    await A(`/applications/${enc(d.id)}/messages`, { body: fd.get('body') });
+    const r = await A(`/applications/${enc(d.id)}/messages`, { body: fd.get('body') });
+    toast(r.sendError ? `沒有傳到對方的 LINE：${r.sendError}` : '已傳到對方的 LINE');
   };
   App.actions.aApplyAccept = async (d) => {
     if (!confirm(`確認讓 ${d.name} 加入這一場？`)) return;
     const r = await A(`/applications/${enc(d.id)}/accept`, {});
-    toast(r.status === 'confirmed' ? `${d.name} 已加入：正取` : `${d.name} 已加入：候補第 ${r.position} 位`);
+    toast(`${d.name} 已加入：${r.status === 'confirmed' ? '正取' : `候補第 ${r.position} 位`}${sentText(r)}`);
   };
   App.actions.aApplyDecline = async (d) => {
     const message = prompt(`婉拒 ${d.name} 的申請。要附一段話給對方嗎？（可留空）`);
     if (message === null) return;
-    await A(`/applications/${enc(d.id)}/decline`, { message });
-    toast('已婉拒');
+    toast(`已婉拒${sentText(await A(`/applications/${enc(d.id)}/decline`, { message }))}`);
   };
 
   // ---------- 抽籤紀錄（例如場地抽籤：誰已經抽了、誰抽中） ----------
@@ -920,9 +921,14 @@
           <input type="hidden" name="hasLedgerVisible" value="1">
           <div class="full hint">勾選時，季打成員的報名頁會多一個「帳本」分頁，內容和「管理 → 記帳」相同；臨打看不到。取消勾選就只有管理員看得到。</div>
           ${notice}
-          <div class="full hint">臨打費設了兩個以上的價錢時，臨打報名（報名頁、幫朋友報名、臨時申請）會多一個選價錢的步驟，群組可以打「+1 $200」或「+1 說明」；點名收費時帶入他選的金額，管理員可以改。群組直接打「+1」的收第一行的價錢。最多 6 個價錢，說明最多 10 個字。改了報名規則，還沒開打的場次會重新計算開放與截止時間。</div>
+          <div class="full hint">臨打費設了兩個以上的價錢時，臨打報名（報名頁、幫朋友報名）會多一個選價錢的步驟，群組可以打「+1 $200」或「+1 說明」；點名收費時帶入他選的金額，管理員可以改。群組直接打「+1」的收第一行的價錢。最多 6 個價錢，說明最多 10 個字。改了報名規則，還沒開打的場次會重新計算開放與截止時間。</div>
           <div class="full"><button class="primary" type="submit">儲存</button></div>
         </form>
+      </section>
+      <section class="card">
+        <h2>我的通知</h2>
+        <label class="check" style="margin-top:8px"><input type="checkbox" data-change="aNotifyApply" ${s.notifyApply ? 'checked' : ''}>有新的臨時申請時，用 LINE 私訊我</label>
+        <div class="hint" style="margin-top:8px">只影響你自己，其他管理員各自設定。每筆新申請用 1 則推播額度；對方之後說的話不另外通知，看「管理」旁邊的數字。要先${s.lineId ? `<a href="https://line.me/R/ti/p/${enc(s.lineId)}">把官方帳號加為好友</a>` : '把官方帳號加為好友'}才收得到。</div>
       </section>
       ${isOwner() ? `<section class="card">
         <details>
@@ -934,6 +940,13 @@
           </form>
         </details>
       </section>` : ''}`;
+  };
+
+  App.changes.aNotifyApply = async (input) => {
+    await A('/notify-apply', { on: input.checked });
+    toast(input.checked ? '有新申請時會私訊你' : '不再私訊你');
+    input.disabled = false;
+    return App.KEEP; // 不重畫，免得蓋掉上面還沒儲存的設定
   };
 
   App.forms.aDeleteClub = async (fd) => {

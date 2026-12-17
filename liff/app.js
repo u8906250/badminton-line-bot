@@ -68,11 +68,13 @@ function relogin() {
   } catch {
     return false;
   }
-  const club = App.state.clubId || new URLSearchParams(location.search).get('club');
+  // 網址上的參數（哪個球團、要直接打開哪一筆申請）帶過去
+  const now = new URLSearchParams(location.search);
+  const keep = ['club', 'apply'].filter((k) => now.get(k)).map((k) => `${k}=${encodeURIComponent(now.get(k))}`).join('&');
   liff.logout();
   if (liff.isInClient()) {
     // LINE 裡面：重新開一次 LIFF 網址，LINE 會給新的 token
-    location.replace(`https://liff.line.me/${CONFIG.LIFF_ID}${club ? `?club=${encodeURIComponent(club)}` : ''}`);
+    location.replace(`https://liff.line.me/${CONFIG.LIFF_ID}${keep ? `?${keep}` : ''}`);
   } else {
     liff.login({ redirectUri: location.href });
   }
@@ -506,7 +508,7 @@ document.addEventListener('change', async (ev) => {
   if (!fn) return;
   input.disabled = true;
   try {
-    await fn(input, { ...input.dataset });
+    if ((await fn(input, { ...input.dataset })) === App.KEEP) return;
   } catch (e) {
     toast(e.message);
   }
@@ -527,6 +529,9 @@ App.start = async () => {
     App.state.me = await api('/me');
     $('title').textContent = App.state.me.club.name;
     $('subtitle').textContent = { owner: '擁有者', admin: '管理員' }[App.state.me.role] || '';
+    // 新申請通知裡的連結：管理員直接打開那一筆
+    const applyId = new URLSearchParams(location.search).get('apply');
+    if (applyId && App.state.me.isAdmin) App.go('a-apply', { id: applyId });
     await App.render();
   } catch (e) {
     $('title').textContent = '無法載入';

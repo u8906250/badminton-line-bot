@@ -96,6 +96,28 @@ export async function getGroupMemberProfile(
   }
 }
 
+/** 一對一聊天室裡那個人的名字與頭像（傳過訊息就查得到，不用加好友；封鎖官方帳號的查不到）。查不到回傳 null。 */
+export async function getUserProfile(env: Env, userId: string): Promise<{ displayName: string; pictureUrl?: string } | null> {
+  try {
+    return (await (await call(env, `/v2/bot/profile/${userId}`)).json()) as { displayName: string; pictureUrl?: string };
+  } catch (e) {
+    console.warn('getUserProfile failed', e);
+    return null;
+  }
+}
+
+let basicId: string | null = null;
+/** 官方帳號的 ID（例如「@123abcde」），用來組打開聊天室的網址。不會變，同一個 isolate 查一次就好；查不到回傳 null。 */
+export async function getBasicId(env: Env): Promise<string | null> {
+  if (basicId) return basicId;
+  try {
+    basicId = ((await (await call(env, '/v2/bot/info')).json()) as { basicId?: string }).basicId ?? null;
+  } catch (e) {
+    console.error('getBasicId failed', e);
+  }
+  return basicId;
+}
+
 /** 驗證 LIFF 的 ID token，回傳 userId（sub）與基本資料；失敗回傳 null。 */
 export async function verifyIdToken(
   env: Env,

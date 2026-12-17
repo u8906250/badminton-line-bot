@@ -4,8 +4,8 @@ import { Hono, type Context } from 'hono';
 import { cors } from 'hono/cors';
 import type { Session } from './types';
 import { UserError, isAdmin } from './types';
-import { getGroupMemberProfile, verifyIdToken } from './line';
-import { audit, ensureMember, getClubAndRole, getSession, upsertUser } from './db';
+import { getBasicId, getGroupMemberProfile, verifyIdToken } from './line';
+import { ensureMember, getClubAndRole, getSession, upsertUser } from './db';
 import * as svc from './service';
 import { pushPromoted } from './notify';
 import { registerAdminRoutes } from './admin';
@@ -14,7 +14,7 @@ import { canViewLedger, ledgerView } from './ledger';
 import { feedbackEnabled, submitFeedback } from './feedback';
 import { ledgerDownload } from './ledgerexport';
 import * as apply from './apply';
-import { type AppEnv, body, handler } from './http';
+import { type AppEnv, handler } from './http';
 
 
 export const api = new Hono<AppEnv>();
@@ -30,7 +30,7 @@ export function allowedOrigin(origin: string, liffOrigin: string): string | null
 api.use('*', (c, next) =>
   cors({
     origin: (origin) => allowedOrigin(origin, c.env.LIFF_ORIGIN),
-    allowHeaders: ['Authorization', 'Content-Type', 'X-Apply-Key'],
+    allowHeaders: ['Authorization', 'Content-Type'],
     allowMethods: ['GET', 'POST', 'OPTIONS'],
     maxAge: 86400,
   })(c, next),
@@ -59,34 +59,15 @@ api.get('/exports/ledger/:token', async (c) => {
   }
 });
 
-// 臨時報名申請（規則在 apply.ts）：給不在 LINE 群組的人用的公開頁面（liff/apply.html?club=…&s=<場次>），不用 LINE 登入，
-// 所以要在登入檢查之前註冊。申請人用第一次申請時拿到的金鑰認人（X-Apply-Key）。
-const applyKey = (c: Context<AppEnv>) => c.req.header('X-Apply-Key') || null;
-const pathParam = (c: Context<AppEnv>, k: string) => c.req.param(k) ?? '';
-api.get('/apply/:clubId', handler(async (c) => apply.applyInfo(c.env, pathParam(c, 'clubId'), applyKey(c), c.req.query('s') || null)));
-api.post(
+// 臨時報名申請的公開頁面（liff/apply.html?club=…&s=<場次>）：給不在 LINE 群組的人看那一場、打開官方帳號的聊天室申請，
+// 不用登入，所以要在登入檢查之前註冊。申請和對話都在聊天室（commands.ts 收到一對一訊息 → apply.ts 的 handleChat）。
+api.get(
   '/apply/:clubId',
   handler(async (c) => {
-    const clubId = pathParam(c, 'clubId');
-    const r = await apply.submitApplication(c.env, clubId, applyKey(c), await body(c), c.req.header('CF-Connecting-IP') ?? null);
-    await audit(c.env.DB, clubId, r.applicantId, 'application.create', { id: r.id });
-    return { id: r.id, key: r.key };
-  }),
-);
-api.post(
-  '/apply/:clubId/applications/:id/messages',
-  handler(async (c) => {
-    await apply.applicantMessage(c.env, pathParam(c, 'clubId'), applyKey(c), pathParam(c, 'id'), (await body(c)).body);
-  }),
-);
-api.post(
-  '/apply/:clubId/applications/:id/withdraw',
-  handler(async (c) => {
-    const clubId = pathParam(c, 'clubId');
-    const { club, session, promoted, applicantId } = await apply.withdraw(c.env, clubId, applyKey(c), pathParam(c, 'id'));
-    await audit(c.env.DB, clubId, applicantId, 'application.withdraw', { id: pathParam(c, 'id') });
-    // 已確認的人取消、有人遞補：和成員自己取消一樣通知群組
-    if (promoted) c.executionCtx.waitUntil(pushPromoted(c.env, club, session, promoted));
+    const info = await apply.applyInfo(c.env, c.req.param('clubId') ?? '', c.req.query('s') || null);
+    const open = info.session?.status === 'open' && Date.parse(info.session.startAt) > Date.now();
+    const lineId = open ? await getBasicId(c.env) : null;
+    return { ...info, text: open ? info.text : null, lineId, lineUrl: lineId && info.text ? apply.lineChatUrl(lineId, info.text) : null };
   }),
 );
 

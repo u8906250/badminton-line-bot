@@ -975,7 +975,6 @@ export async function deleteClub(env: Env, club: Club, actorRole: Role, confirmN
   await env.DB.batch([
     del('DELETE FROM application_messages WHERE application_id IN (SELECT id FROM applications WHERE club_id = ?)'),
     del('DELETE FROM applications WHERE club_id = ?'),
-    del('DELETE FROM applicants WHERE club_id = ?'),
     del('DELETE FROM registrations WHERE session_id IN (SELECT id FROM sessions WHERE club_id = ?)'),
     del('DELETE FROM sessions WHERE club_id = ?'),
     del('DELETE FROM season_members WHERE season_id IN (SELECT id FROM seasons WHERE club_id = ?)'),
@@ -990,8 +989,7 @@ export async function deleteClub(env: Env, club: Club, actorRole: Role, confirmN
       `DELETE FROM users WHERE substr(line_user_id, 1, ?1) = ?2
          AND line_user_id NOT IN (SELECT user_id FROM club_members)
          AND line_user_id NOT IN (SELECT user_id FROM season_members)
-         AND line_user_id NOT IN (SELECT user_id FROM registrations)
-         AND line_user_id NOT IN (SELECT user_id FROM applicants WHERE user_id IS NOT NULL)`,
+         AND line_user_id NOT IN (SELECT user_id FROM registrations)`,
     ).bind(EXTERNAL_PREFIX.length, EXTERNAL_PREFIX),
   ]);
   return removed ?? {};
