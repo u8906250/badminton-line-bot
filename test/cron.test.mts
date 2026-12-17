@@ -150,16 +150,34 @@ for (const id of ids) {
   assert.deepEqual(list.map((s: any) => [s.id.slice(-5), s.status]), [['10-17', 'done'], ['10-24', id === 'c09' ? 'cancelled' : 'open'], ['10-31', 'scheduled'], ['11-07', 'scheduled'], ['11-14', 'scheduled']], id);
 }
 
-// ---- 一輪只呼叫 D1 兩次：讀一次（球團、時段、季期、場次、待寄的意見回饋）、寫一次（補場次、季打佔位、推進狀態） ----
-// 免費方案每次執行 10 ms CPU，正式環境每次呼叫約 1 ms；2026-11-29 之前一輪是 3 + 2 × 球團數次（1 團 5 次）
+// ---- 一輪最多呼叫 D1 兩次：讀一次（球團、時段、季期、場次、要不要寫、待寄的意見回饋）；有要更新的東西才寫一次 ----
+// 免費方案每次執行 10 ms CPU，正式環境每次呼叫約 1 ms；2026-11-29 之前一輪是 3 + 2 × 球團數次（1 團 5 次），
+// 11-29 改成讀一次、寫一次，12-13 再改成沒有要更新的就不寫
 {
   let calls = 0;
   const counted: any = { prepare: (sql: string) => env.DB.prepare(sql), batch: (l: any[]) => { calls++; return env.DB.batch(l); } };
-  for (const fb of [{}, { FEEDBACK_TO: 'a@b.c', RESEND_API_KEY: 'k' }]) {
+  const once = async (t: number, fb: object = {}) => {
     calls = 0;
-    await runCron({ ...env, ...fb, DB: counted }, run(week + 3));
-    assert.equal(calls, 2, `5 個球團一輪也只呼叫兩次（${Object.keys(fb).length ? '意見回饋開著、沒有待寄的' : '意見回饋沒開'}）`);
-  }
+    await runCron({ ...env, ...fb, DB: counted }, t);
+    return calls;
+  };
+  const t = run(week + 3);
+  await once(t); // 先把這個時間點該做的做完
+  assert.equal(await once(t), 1, '沒有要更新的：只讀一次');
+  assert.equal(await once(t, { FEEDBACK_TO: 'a@b.c', RESEND_API_KEY: 'k' }), 1, '意見回饋開著、沒有待寄的也一樣');
+  // 有場次該推進狀態（不管是不是這一輪輪到的球團）：多寫一次，而且真的推進了
+  const open = q(`SELECT id FROM sessions WHERE status='open' LIMIT 1`)[0].id;
+  q(`UPDATE sessions SET status='scheduled' WHERE id=?`, open);
+  assert.equal(await once(t), 2);
+  assert.equal(q(`SELECT status FROM sessions WHERE id=?`, open)[0].status, 'open');
+  assert.equal(await once(t), 1);
+  // 輪到的球團缺季打佔位（例如被刪掉、或用 SQL 加進季打名單）：多寫一次補回來
+  const t2 = run(await turnOf('c02', week + 4));
+  await once(t2);
+  q(`DELETE FROM registrations WHERE id='c02-sat_2026-10-31_s_U2'`);
+  assert.equal(await once(t2), 2);
+  assert.equal(q(`SELECT status FROM registrations WHERE id='c02-sat_2026-10-31_s_U2'`)[0]?.status, 'confirmed');
+  assert.equal(await once(t2), 1);
 }
 
 // ---- 帳本權限的查詢改寫後，別的球團的季打名單再多也不影響結果 ----

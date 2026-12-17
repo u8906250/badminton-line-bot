@@ -1,8 +1,10 @@
 // 排程：每 5 分鐘執行一次。所有步驟都可重複執行，漏跑一次下一輪會補上。
 //
-// 容量：免費方案每次執行只有 10 ms 的 CPU，而每次 D1 呼叫本身就要約 1 ms（正式環境實測），所以一輪只「讀一次、寫一次」：
-// 讀：輪到的球團、它們的時段、季期、已建好的場次，加上有沒有待寄的意見回饋，一個 batch；
-// 寫：補場次、季期、季打佔位，加上推進所有球團的場次狀態，一個 batch。有待寄的意見回饋才多呼叫。
+// 容量：免費方案每次執行只有 10 ms 的 CPU，而每次 D1 呼叫本身就要約 1 ms（正式環境實測），所以一輪最多「讀一次、寫一次」：
+// 讀：輪到的球團、它們的時段、季期、已建好的場次、要不要寫（有沒有場次該推進狀態、有沒有缺季打佔位），
+//     加上有沒有待寄的意見回饋，一個 batch；
+// 寫：補場次、季期、季打佔位，加上推進所有球團的場次狀態，一個 batch——沒有要更新的東西就不送（大部分輪次只有讀的那一次）。
+// 有待寄的意見回饋才多呼叫。
 // （2026-11-16 查到排程 CPU p50 約 7 ms、p90 超過 10 ms，當時一輪 5 次呼叫、每場各一句季打佔位，11-29 改成這樣。）
 // 推進場次狀態是每輪對所有球團做（三句 SQL，和球團數無關）；補場次則是每輪只輪到 CLUBS_PER_RUN 個球團，
 // 球團多了就是每個球團隔比較久才輪到一次，不會讓單輪的工作量跟著變大。
@@ -22,12 +24,15 @@ export const CLUBS_PER_RUN = 5;
 
 export async function runCron(env: Env, now = Date.now()): Promise<void> {
   const due = feedbackDueStmt(env); // 意見回饋沒開或沒設寄信金鑰時是 null
-  const res = await env.DB.batch([...clubDataStmts(env.DB, now), ...(due ? [due] : [])]);
-  // 補場次之後再推進狀態（同一個 batch 依序執行），剛建好的場次這一輪就會是對的狀態
-  await env.DB.batch([...sessionWrites(env.DB, now, clubData(res)), ...advanceStmts(env.DB, now)]);
+  const res = await env.DB.batch([...clubDataStmts(env.DB, now), pendingStmt(env.DB, now), ...(due ? [due] : [])]);
+  const pending = res[4].results[0] as { advance: number; seed: number };
+  const writes = sessionWrites(env.DB, now, clubData(res), pending.seed > 0);
+  // 補場次之後再推進狀態（同一個 batch 依序執行），剛建好的場次這一輪就會是對的狀態；什麼都不用改就不送
+  const advance = pending.advance > 0 || writes.length > 0 ? advanceStmts(env.DB, now) : [];
+  if (writes.length || advance.length) await env.DB.batch([...writes, ...advance]);
   // 通知出問題不能拖累排場次、推進狀態
   await announceOpened(env, now).catch((e) => console.error('announceOpened failed', e));
-  if (due && (res[4].results[0] as { n: number }).n > 0) await deliverFeedback(env, now).catch((e) => console.error('deliverFeedback failed', e));
+  if (due && (res[5].results[0] as { n: number }).n > 0) await deliverFeedback(env, now).catch((e) => console.error('deliverFeedback failed', e));
 }
 
 /** 依球團規則算出某場的報名開放與截止時間。 */
@@ -90,6 +95,24 @@ function clubDataStmts(db: D1Database, now: number, onlyClubId?: string): D1Prep
   ];
 }
 
+/**
+ * 這一輪要不要寫：advance = 所有球團裡該推進狀態的場次數（條件和 advanceStmts 一樣，靠 idx_sessions_status 只看還沒結束的）；
+ * seed = 這一輪的球團缺幾個季打佔位（範圍和 sessionWrites 最後那句補佔位一樣，用 registrations 的主鍵查）。
+ * 選球團的參數和 clubDataStmts 一樣是 ?1、?2；?3 是時間下限，?4 是現在。
+ */
+function pendingStmt(db: D1Database, now: number): D1PreparedStatement {
+  return db
+    .prepare(
+      `SELECT
+         (SELECT COUNT(*) FROM sessions WHERE status IN ('scheduled', 'open', 'closed')
+            AND (end_at <= ?4 OR (status <> 'closed' AND reg_close_at <= ?4) OR (status = 'scheduled' AND reg_open_at <= ?4 AND reg_close_at > ?4))) AS advance,
+         (SELECT COUNT(*) FROM sessions s JOIN season_members sm ON sm.season_id = s.season_id
+          WHERE s.club_id IN (SELECT id FROM (${TURN_SQL})) AND s.start_at > ?3 AND s.end_at > ?4 AND s.status NOT IN ('cancelled', 'done')
+            AND NOT EXISTS (SELECT 1 FROM registrations r WHERE r.id = s.id || '_s_' || sm.user_id)) AS seed`,
+    )
+    .bind(...turnBinds(now), iso(now - 2 * DAY_MS), iso(now));
+}
+
 type ExistingSession = Pick<Session, 'id' | 'club_id' | 'season_id' | 'end_at'>;
 interface ClubData {
   clubs: Club[];
@@ -109,16 +132,17 @@ const clubData = (res: D1Result[]): ClubData => ({
  * onlyClubId：只處理這個球團（管理員改了時段或季期，要立刻生效）；沒帶就是排程，處理這一輪輪到的球團。
  */
 export async function generateSessions(env: Env, now: number, onlyClubId?: string): Promise<void> {
-  const writes = sessionWrites(env.DB, now, clubData(await env.DB.batch(clubDataStmts(env.DB, now, onlyClubId))));
+  // 管理員改了時段、季期：一律補一次季打佔位
+  const writes = sessionWrites(env.DB, now, clubData(await env.DB.batch(clubDataStmts(env.DB, now, onlyClubId))), true);
   if (writes.length) await env.DB.batch(writes);
 }
 
 /**
  * 補場次要寫的語句：還沒建的場次、季期晚於場次建立時補上 season_id，最後一句把這些球團還沒打完、有季期的場次
- * 補齊季打佔位（INSERT OR IGNORE，已經有的那筆含請假不動）。用 SQL 直接加進季打名單的人（seed.sql）也是靠這一句
+ * 補齊季打佔位（INSERT OR IGNORE，已經有的那筆含請假不動；seed = 有缺的佔位，沒建場次又沒缺就不加這一句）。用 SQL 直接加進季打名單的人（seed.sql）也是靠這一句
  * 出現在已建好的場次。之前是每一場各一句，場次多了語句就多；現在不管幾場都是一句。
  */
-function sessionWrites(db: D1Database, now: number, data: ClubData): D1PreparedStatement[] {
+function sessionWrites(db: D1Database, now: number, data: ClubData, seed: boolean): D1PreparedStatement[] {
   const nowStr = iso(now);
   const stmts: D1PreparedStatement[] = [];
   const withSeasons: string[] = [];
@@ -163,7 +187,8 @@ function sessionWrites(db: D1Database, now: number, data: ClubData): D1PreparedS
       }
     }
   }
-  if (withSeasons.length) {
+  // 補季打佔位：排程查到有缺的（seed），或這一輪建了場次、補了季期，才需要這一句
+  if (withSeasons.length && (seed || stmts.length)) {
     stmts.push(
       db
         .prepare(
